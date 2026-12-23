@@ -3,13 +3,12 @@
 - ``ChatCompletionMt``: any OpenAI-compatible ``/chat/completions`` endpoint
   (DeepSeek, DashScope compatible-mode, Ollama, LM Studio, llama-server, vLLM …),
   with a short rolling context and glossary hints.
-- ``HyMtLocal``: Tencent Hy-MT2 1.8B GGUF in-process via ``llama-cpp-python``.
+- ``HyMtLocal``: Tencent Hy-MT GGUF in-process via ``llama-cpp-python``.
 - ``CachedMt`` / ``FallbackMt``: LRU cache and primary → fallback chaining.
 """
 
 from __future__ import annotations
 
-import os
 import threading
 import time
 from collections import OrderedDict, deque
@@ -19,6 +18,7 @@ from typing import Any
 
 import httpx
 
+from src.engines.pipeline.cpu_budget import cpu_budget
 from src.engines.pipeline.model_manifests import HYMT
 from src.engines.pipeline.mt import MtBackend
 from src.utils.circuit_breaker import CircuitBreaker
@@ -52,37 +52,47 @@ _SYSTEM_PROMPT = (
     "Output only the translation, without quotes, notes or explanations."
 )
 
-HYMT_DEFAULT_REPO = "tencent/Hy-MT2-1.8B-GGUF"
-HYMT_DEFAULT_FILE = "Hy-MT2-1.8B-Q4_K_M.gguf"
-HYMT_DOWNLOAD_MB = 1133
-
 
 @dataclass(frozen=True)
 class HyMtModel:
     id: str
     repo_id: str
-    filename: str
-    size_mb: int
     label: str
     note: str
+    preview: bool = True
+
+    @property
+    def filename(self) -> str:
+        return HYMT[self.repo_id].files[0].path
+
+    @property
+    def size_mb(self) -> int:
+        return round(HYMT[self.repo_id].size / 1_000_000)
 
 
 HYMT_MODELS: tuple[HyMtModel, ...] = (
     HyMtModel(
-        "hy-mt2-1.8b",
-        HYMT_DEFAULT_REPO,
-        HYMT_DEFAULT_FILE,
-        HYMT_DOWNLOAD_MB,
-        "Hy-MT2 1.8B（推荐）",
-        "约 1.1 GB；CPU 上每句约 1 秒，质量远好于 NLLB",
+        "hy-mt3-1.8b",
+        "tencent/Hy-MT3-1.8B-GGUF",
+        "Hy-MT3 1.8B · Q4_K_M",
+        "轻量版，支持字幕预翻译。",
+    ),
+    HyMtModel(
+        "hy-mt3-7b",
+        "tencent/Hy-MT3-7B-GGUF",
+        "Hy-MT3 7B · Q4_K_M",
+        "更大的模型，只翻译定稿。",
+        preview=False,
+    ),
+    HyMtModel(
+        "hy-mt2-1.8b", "tencent/Hy-MT2-1.8B-GGUF", "Hy-MT2 1.8B · Q4_K_M", "保留旧版模型及缓存。"
     ),
     HyMtModel(
         "hy-mt2-7b",
         "tencent/Hy-MT2-7B-GGUF",
-        "Hy-MT2-7B-Q4_K_M.gguf",
-        4625,
-        "Hy-MT2 7B（质量最好）",
-        "约 4.6 GB；需 8 GB 以上空闲内存，纯 CPU 每句 2–9 秒，建议有独显时用",
+        "Hy-MT2 7B · Q4_K_M",
+        "旧版大模型，只翻译定稿。",
+        preview=False,
     ),
 )
 
@@ -129,6 +139,10 @@ class CachedMt:
         return self._inner
 
     @property
+    def primary_ready(self) -> bool:
+        return bool(getattr(self._inner, "primary_ready", self._inner.configured))
+
+    @property
     def configured(self) -> bool:
         return bool(self._inner.configured)
 
@@ -172,6 +186,10 @@ class FallbackMt:
         self._fallback_logged_at = 0.0
         self._fallback_started = False
         self._breaker = CircuitBreaker()
+
+    @property
+    def primary_ready(self) -> bool:
+        return self._primary.configured
 
     @property
     def configured(self) -> bool:
@@ -330,7 +348,7 @@ class ChatCompletionMt:
 
 
 def hymt_prompt(text: str, target_lang: str) -> str:
-    """Official Hy-MT2 single-turn instruction."""
+    """Official Hy-MT single-turn instruction."""
     if (target_lang or "")[:2].lower() == "zh":
         return f"将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
     return (
@@ -339,21 +357,22 @@ def hymt_prompt(text: str, target_lang: str) -> str:
     )
 
 
-def default_hymt_dir() -> Path:
+def default_hymt_dir(repo_id: str = HYMT_MODELS[0].repo_id) -> Path:
     from src.utils.resource_paths import model_resource_root
 
-    return model_resource_root() / "mt" / "hy-mt2"
+    family = "hy-mt3" if repo_id.startswith("tencent/Hy-MT3-") else "hy-mt2"
+    return model_resource_root() / "mt" / family
 
 
 class HyMtLocal:
-    """Hy-MT2 GGUF translated in-process with llama-cpp-python (GPU offload when present)."""
+    """Hy-MT GGUF translated in-process with llama-cpp-python (GPU offload when present)."""
 
     def __init__(
         self,
         *,
-        repo_id: str = HYMT_DEFAULT_REPO,
-        filename: str = HYMT_DEFAULT_FILE,
-        download_mb: int = HYMT_DOWNLOAD_MB,
+        repo_id: str = HYMT_MODELS[0].repo_id,
+        filename: str = HYMT_MODELS[0].filename,
+        download_mb: int = HYMT_MODELS[0].size_mb,
         model_dir: Path | None = None,
         device_preference: str = "auto",
         n_ctx: int = 2048,
@@ -362,7 +381,7 @@ class HyMtLocal:
         self._repo_id = repo_id
         self._filename = filename
         self._download_mb = int(download_mb)
-        self._model_dir = model_dir or default_hymt_dir()
+        self._model_dir = model_dir or default_hymt_dir(repo_id)
         self._device_preference = (device_preference or "auto").lower()
         self._n_ctx = int(n_ctx)
         self._auto_download = auto_download
@@ -405,28 +424,34 @@ class HyMtLocal:
         try:
             ok = self._load()
         except Exception as exc:
-            logger.warning(f"Hy-MT2 加载失败: {exc}")
+            logger.warning(f"Hy-MT 加载失败: {exc}")
         with self._lock:
             self._ready = ok
             self._failed = not ok
             self._loading = False
         if ok:
-            logger.info(f"Hy-MT2 已就绪: {self.model_path.name}")
+            logger.info(f"Hy-MT 已就绪: {self.model_path.name}")
 
     def _load(self) -> bool:
         try:
             from llama_cpp import Llama
         except ImportError:
-            logger.warning("Hy-MT2 需要 llama-cpp-python：pip install llama-cpp-python")
+            logger.warning("Hy-MT 需要 llama-cpp-python：pip install llama-cpp-python")
             return False
-        if not self.model_path.is_file() and not self._download():
+        manifest = HYMT.get(self._repo_id)
+        if manifest is None or self._filename != manifest.files[0].path:
+            logger.warning("Hy-MT 模型与文件清单不匹配")
+            return False
+        if not manifest.ready(self._model_dir) and not self._download():
             return False
         gpu_layers = 0 if self._device_preference == "cpu" else -1
+        threads = cpu_budget().mt
         llm = Llama(
             model_path=str(self.model_path),
             n_ctx=self._n_ctx,
             n_gpu_layers=gpu_layers,
-            n_threads=max(1, (os.cpu_count() or 4) // 2),
+            n_threads=threads,
+            n_threads_batch=threads,
             verbose=False,
         )
         with self._lock:
@@ -435,22 +460,22 @@ class HyMtLocal:
 
     def _download(self) -> bool:
         if not self._auto_download:
-            logger.warning(f"Hy-MT2 模型不存在且禁用下载: {self.model_path}")
+            logger.warning(f"Hy-MT 模型不存在且禁用下载: {self.model_path}")
             return False
         manifest = HYMT.get(self._repo_id)
         if manifest is None:
-            logger.warning(f"未知的 Hy-MT2 仓库 {self._repo_id}，无法下载")
+            logger.warning(f"未知的 Hy-MT 仓库 {self._repo_id}，无法下载")
             return False
         try:
             manifest.fetch(
                 self._model_dir,
-                label=f"Hy-MT2 翻译 · {self._filename}",
+                label=f"Hy-MT 翻译 · {self._filename}",
                 key=f"mt:{self._repo_id}/{self._filename}",
             )
         except Exception as exc:
-            logger.warning(f"Hy-MT2 下载失败: {exc}")
+            logger.warning(f"Hy-MT 下载失败: {exc}")
             return False
-        return self.model_path.is_file()
+        return manifest.ready(self._model_dir)
 
     def translate(self, text: str, *, source_lang: str, target_lang: str) -> str | None:
         text = (text or "").strip()
@@ -476,6 +501,6 @@ class HyMtLocal:
             now = time.time()
             if now - self._last_err_at >= _LOG_INTERVAL_SEC:
                 self._last_err_at = now
-                logger.warning(f"Hy-MT2 翻译失败: {exc}")
+                logger.warning(f"Hy-MT 翻译失败: {exc}")
             return None
         return clean_llm_output(str(content or "")) or None

@@ -1,14 +1,16 @@
 """Qt integration tests for subtitle overlay window."""
 
 import pytest
+from PyQt6.QtCore import QRect, Qt
 
+from src.gui.subtitle_layout import fit_to_screen
 from src.gui.subtitle_overlay import Caption, SubtitleOverlay
 from src.models.enums import Direction
 
 
 @pytest.fixture
 def overlay(qtbot):
-    w = SubtitleOverlay(Direction.OUTBOUND)
+    w = SubtitleOverlay(Direction.OUTBOUND, history_lines=2, show_original=True)
     qtbot.addWidget(w)
     w.show()
     return w
@@ -48,7 +50,7 @@ def test_next_caption_waits_for_reading_time(overlay, qtbot):
 
 def test_caption_shows_immediately_after_reading_time(overlay):
     overlay.set_text("a", "第一句", is_final=True)
-    overlay._dwell_timer.stop()
+    overlay._lanes[Direction.OUTBOUND].dwell.stop()
     overlay.set_text("b", "第二句", is_final=True)
     assert overlay._translated.text() == "第二句"
 
@@ -60,7 +62,11 @@ def test_backlog_overflow_skips_to_history(overlay):
         overlay.set_text("", f"line-{i}", is_final=True)
 
     assert overlay._translated.text() == "line-0"
-    assert [c.translated for c in overlay._queue] == ["line-5", "line-6", "line-7"]
+    assert [c.translated for c in overlay._lanes[Direction.OUTBOUND].queue] == [
+        "line-5",
+        "line-6",
+        "line-7",
+    ]
     assert [c.translated for c in overlay._history] == [f"line-{i}" for i in range(1, 5)]
 
 
@@ -73,11 +79,17 @@ def test_reading_time_bounds():
 
 
 def test_overlay_lock_toggles_mouse_transparency(overlay):
-    assert not overlay.is_locked()
-    overlay.set_locked(True)
     assert overlay.is_locked()
-    overlay.set_locked(False)
+    overlay.adjust(None)
     assert not overlay.is_locked()
+    assert not overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert not overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    overlay.set_text("", "实况")
+    assert not overlay.is_locked() and overlay.isVisible()
+    overlay.end_adjustment()
+    assert overlay.is_locked() and overlay.isVisible()
+    assert overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+    assert overlay.windowFlags() & Qt.WindowType.WindowTransparentForInput
 
 
 def test_overlay_geometry(overlay):
@@ -93,22 +105,22 @@ def test_taller_window_shows_more_history(overlay, qtbot):
     overlay.set_text("", "line-0", is_final=True)
     for i in range(1, 12):
         overlay.set_text("", f"line-{i}", is_final=True)
-    while overlay._queue:
-        overlay._advance_queue()
+    while overlay._lanes[Direction.OUTBOUND].queue:
+        overlay._advance_queue(Direction.OUTBOUND)
 
     overlay.setGeometry(50, 60, 480, 120)
     qtbot.wait(20)
-    short_count = len(overlay._visible_history_entries())
+    short_count = overlay._history_label.text().count("line-")
 
     overlay.setGeometry(50, 60, 480, 420)
     qtbot.wait(20)
-    tall_count = len(overlay._visible_history_entries())
+    tall_count = overlay._history_label.text().count("line-")
 
     assert tall_count > short_count
     assert overlay._translated.text() == "line-11"
 
 
-def test_font_scales_with_window_size(overlay, qtbot):
+def test_font_is_independent_of_window_size(overlay, qtbot):
     overlay.set_font_size(22)
     overlay.setGeometry(40, 40, 560, 130)
     qtbot.wait(20)
@@ -116,13 +128,11 @@ def test_font_scales_with_window_size(overlay, qtbot):
 
     overlay.setGeometry(40, 40, 1120, 260)
     qtbot.wait(20)
-    assert overlay._font_size == 44
-    margins = overlay.layout().contentsMargins()
-    assert (margins.left(), margins.top()) == (40, 28)
+    assert overlay._translated.font().pixelSize() == 22
 
     overlay.setGeometry(40, 40, 280, 80)
     qtbot.wait(20)
-    assert overlay._font_size == 11
+    assert overlay._translated.font().pixelSize() == 22
 
 
 def test_widening_alone_does_not_zoom_text(overlay, qtbot):
@@ -176,11 +186,11 @@ def test_merged_overlay_tags_each_speaker(qtbot):
     qtbot.addWidget(w)
     assert w.key == "merged"
     w.set_text("Enemy mid", "中路有敌人", speaker=Direction.INBOUND)
-    assert "对方" in w._translated.text()
-    w._dwell_timer.stop()
+    assert "对方" not in w._translated.text()
     w.set_text("收到", "Copy that", speaker=Direction.OUTBOUND)
     assert "我" in w._translated.text()
-    assert "对方" in w._history_label.text()
+    assert "对方" in w._translated.text()
+    assert not w._history_label.text()
 
     w.set_text("push", "推", is_final=False, speaker=Direction.INBOUND)
     w.set_text("wait", "等等", is_final=False, speaker=Direction.OUTBOUND)
@@ -192,13 +202,13 @@ def test_merged_overlay_tags_each_speaker(qtbot):
 
 
 def test_locked_overlay_fades_when_idle_and_wakes_on_speech(qtbot):
-    w = SubtitleOverlay(None, locked=True)
+    w = SubtitleOverlay(None)
     qtbot.addWidget(w)
     w.show()
     w._idle_timer.setInterval(20)
     w._fade.setDuration(10)
     w.set_text("a", "第一句")
-    w._dwell_timer.stop()
+    w._lanes[None].dwell.stop()
     w._wake()
     qtbot.waitUntil(lambda: w.windowOpacity() < 0.05, timeout=2000)
 
@@ -207,10 +217,165 @@ def test_locked_overlay_fades_when_idle_and_wakes_on_speech(qtbot):
 
 
 def test_unlocked_overlay_never_fades(qtbot):
-    w = SubtitleOverlay(None, locked=False)
+    w = SubtitleOverlay(None)
+    w.adjust(None)
     qtbot.addWidget(w)
     w.set_text("a", "第一句")
     assert not w._idle_timer.isActive()
     w.set_locked(True)
+    assert w._idle_timer.isActive()
     w.set_auto_hide(False)
     assert not w._idle_timer.isActive()
+
+
+def test_translation_only_hides_source_even_mid_draft(overlay):
+    overlay.set_text("Push mid", "正在翻译…", is_final=False)
+    assert overlay._live.text() == "Push mid" and not overlay._translated.text()
+    overlay.set_show_original(False)
+    assert not overlay._live.text() and not overlay.isVisible()
+    overlay.set_text("Push mid", "进攻中路", is_final=False)
+    assert overlay._live.text() == "进攻中路" and overlay.isVisible()
+    overlay.set_text("Do not push mid", "…", is_final=False)
+    assert not overlay.isVisible()
+    overlay.set_text("Do not push mid", "不要进攻中路")
+    assert not overlay._original.text() and overlay._translated.text() == "不要进攻中路"
+
+
+def test_merged_lanes_advance_and_stop_independently(qtbot):
+    w = SubtitleOverlay(None, history_lines=2, show_original=False)
+    qtbot.addWidget(w)
+    mic, game = Direction.OUTBOUND, Direction.INBOUND
+    for d, word in [(mic, "Cover"), (mic, "Wait"), (game, "撤退"), (game, "小心")]:
+        w.set_text("original", word, speaker=d)
+    assert [c.translated for c in w._current_lines()] == ["撤退", "Cover"]
+    assert "original" not in w._translated.text()
+    w._advance_queue(mic)
+    w.set_text("a", "stopped", speaker=mic)
+    w.set_text("b", "pending", speaker=mic, is_final=False)
+    w.clear_speaker(mic)
+    assert not w._lanes[mic].queue and not w._lanes[mic].dwell.isActive()
+    assert not w._history and not w._live_lines()
+    assert w._lanes[game].dwell.isActive() and "撤退" in w._translated.text()
+    w._advance_queue(game)
+    assert [c.translated for c in w._current_lines()] == ["小心"]
+    assert [c.translated for c in w._history] == ["撤退"]
+
+
+def test_lost_final_expires_without_erasing_other_direction(qtbot):
+    w = SubtitleOverlay(None)
+    qtbot.addWidget(w)
+    w.set_text("a", "draft", speaker=Direction.OUTBOUND, is_final=False)
+    w.set_text("b", "confirmed", speaker=Direction.INBOUND)
+    w._lanes[Direction.OUTBOUND].expiry.start(20)
+    qtbot.waitUntil(lambda: not w._live_lines())
+    assert "confirmed" in w._translated.text()
+    assert w.isVisible()
+
+
+def test_adjustment_sample_never_enters_history_or_dwell(overlay):
+    overlay.adjust(Caption("Enemy spotted mid.", "中路发现敌人。", Direction.INBOUND))
+    assert overlay.isVisible() and not overlay._lanes
+    overlay.set_text("test", "first")
+    assert overlay._translated.text() == "first" and not overlay._history
+    overlay.set_text("test", "second")
+    lane = overlay._lanes[Direction.OUTBOUND]
+    overlay.close()
+    assert not lane.dwell.isActive() and not lane.expiry.isActive()
+
+
+def test_plate_follows_content_without_mutating_saved_bounds(qtbot):
+    w = SubtitleOverlay(None)
+    qtbot.addWidget(w)
+    bounds = w.get_geometry()
+    w.set_text("Fall back", "撤退！", speaker=Direction.INBOUND)
+    small = w._plate
+    assert small.width() < w.width() // 2 and small.height() < w.height() // 2
+    assert w.grab().toImage().pixelColor(10, 10).alpha() == 0
+    assert w._original.isHidden() and w._history_label.isHidden()
+    w.set_text("", "Covering the bridge", speaker=Direction.OUTBOUND)
+    assert w._plate.width() > small.width() and w._plate.height() > small.height()
+    assert w._plate.bottom() == small.bottom() == w.rect().bottom()
+    assert abs(w._plate.center().x() - small.center().x()) <= 1
+    assert bounds == w.get_geometry()
+    w.clear_speaker(Direction.OUTBOUND)
+    assert w._plate == small and w._translated.text() == "撤退！"
+    w.clear_speaker(Direction.INBOUND)
+    assert not w.isVisible() and w._plate.isEmpty()
+
+
+@pytest.mark.parametrize("text", ["进攻中路！" * 20, "abcdefghij" * 16, "A😀中\nB✨字" * 13])
+def test_long_final_pages_before_next_and_archives_once(overlay, text):
+    overlay.resize(280, 90)
+    overlay.set_text("", text)
+    overlay.set_text("", "next")
+    lane = overlay._lanes[Direction.OUTBOUND]
+    pages = []
+    while overlay._translated.text() != "next":
+        assert lane.dwell.isActive() and len(pages) < len(text)
+        page = overlay._translated.text()
+        assert page.count("<br>") <= 1
+        assert overlay._translated.sizeHint().width() <= overlay.width()
+        assert overlay.rect().contains(overlay._plate)
+        pages.append(page.replace("<br>", ""))
+        overlay._advance_queue(Direction.OUTBOUND)
+    assert len(pages) > 1 and "".join(pages) == text.replace("\n", "")
+    assert [e.translated for e in overlay._history] == [text]
+
+
+@pytest.mark.parametrize(("size", "width"), [(72, 280), (22, 560), (28, 560)])
+def test_two_large_finals_fit_a_short_region_before_secondary_text(qtbot, size, width):
+    w = SubtitleOverlay(None, show_original=True, history_lines=10, font_size=size)
+    qtbot.addWidget(w)
+    w.resize(width, 80)
+    for d in Direction:
+        w.set_text("source" * 20, "他们正在从左侧绕过来，先别过桥。" * 5, speaker=d)
+        w.set_text("", "draft" * 20, speaker=d, is_final=False)
+    assert "我" in w._translated.text() and "对方" in w._translated.text()
+    assert w._live.isHidden() and w._original.isHidden()
+    assert w.rect().contains(w._plate)
+    assert w._translated.sizeHint().width() <= w.width()
+    assert all(lane.dwell.isActive() for lane in w._lanes.values())
+
+
+def test_screen_fit_preserves_negative_positions_and_recovers_disconnected_window():
+    primary = QRect(0, 0, 800, 560)
+    left = QRect(-1280, -100, 1280, 720)
+    saved = QRect(-640, -50, 420, 120)
+    assert fit_to_screen(saved, [primary, left]) == saved
+    assert fit_to_screen(saved, [primary]) == QRect(0, 0, 420, 120)
+    assert fit_to_screen(QRect(-300, 10, 400, 120), [primary, left]).right() == -1
+    assert fit_to_screen(QRect(9999, 800, 1500, 1100), [primary]) == primary
+
+
+def test_restored_window_visible_on_current_screen(overlay):
+    overlay.restore_geometry_tuple((4000, 6000, 3000, 2000))
+    assert overlay.screen().availableGeometry().contains(overlay.geometry())
+
+
+def test_pages_reflow_without_repeating_read_text_or_restarting_on_drafts(qtbot):
+    w = SubtitleOverlay(None, font_size=18)
+    qtbot.addWidget(w)
+    w.resize(370, 125)
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    text = "前面的桥上有人，先别过桥。" * 10
+    w.set_text("", text, speaker=game)
+    lane = w._lanes[game]
+    w._advance_queue(game)
+    offset = lane.offset
+    assert offset > 0
+    w.set_text("", text, speaker=mic)
+    assert w.rect().contains(w._plate)
+    w.resize(310, 100)
+    assert lane.offset == offset and lane.page_end > offset
+    lane.dwell.start(123)
+    w.set_text("", "草稿", speaker=mic, is_final=False)
+    assert lane.dwell.interval() == 123
+    w.clear_speaker(mic)
+    assert lane.offset == offset and w.rect().contains(w._plate)
+
+
+def test_double_click_finishes_only_adjustment(overlay, qtbot):
+    overlay.adjust(Caption("", "示例"))
+    qtbot.mouseDClick(overlay, Qt.MouseButton.LeftButton)
+    assert overlay.is_locked() and not overlay.isVisible()
+    assert not overlay._idle_timer.isActive()

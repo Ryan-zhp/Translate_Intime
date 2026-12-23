@@ -16,6 +16,7 @@ from src.utils.logger import logger
 
 # action_id -> default pynput combo (empty = disabled)
 DEFAULT_HOTKEYS: dict[str, str] = {
+    "mute_mic": "<ctrl>+<alt>+u",
     "toggle_mic": "<ctrl>+<alt>+m",
     "toggle_game": "<ctrl>+<alt>+g",
     "stop_all": "<ctrl>+<alt>+s",
@@ -36,6 +37,7 @@ DEFAULT_HOTKEYS: dict[str, str] = {
 
 HOTKEY_LABELS: dict[str, str] = {
     "toggle_mic": "开/关麦克风通道",
+    "mute_mic": "立即静音并关闭麦克风",
     "toggle_game": "开/关游戏字幕通道",
     "stop_all": "停止全部通道",
     "toggle_mic_overlay": "开/关麦克风浮层",

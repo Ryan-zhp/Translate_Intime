@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import re
 import threading
+from collections.abc import Callable
 from typing import Any, override
 
 from PyQt6.QtCore import QEvent, QObject, Qt, pyqtSignal
@@ -106,9 +107,14 @@ class HoldKeyListener(QObject):
     pressed = pyqtSignal()
     released = pyqtSignal()
 
-    def __init__(self, parent: QObject | None = None, *, use_global: bool = True) -> None:
+    def __init__(
+        self, parent: QObject | None = None, *, use_global: bool = True, prefer_global: bool = False
+    ) -> None:
         super().__init__(parent)
         self._use_global = use_global
+        self._prefer_global = prefer_global
+        self.on_change: Callable[[bool], None] | None = None
+        self._generation = 0
         self._lock = threading.Lock()
         self._combo: frozenset[str] = frozenset()
         self._down: set[str] = set()
@@ -122,6 +128,10 @@ class HoldKeyListener(QObject):
     @property
     def combo(self) -> frozenset[str]:
         return self._combo
+
+    def healthy(self) -> bool:
+        listeners = [item for item in (self._listener, self._mouse_listener) if item is not None]
+        return self.global_ok and bool(listeners) and all(item.is_alive() for item in listeners)
 
     def set_combo(self, combo: str) -> None:
         self.stop()
@@ -142,6 +152,7 @@ class HoldKeyListener(QObject):
             self._reset()
 
     def stop(self) -> None:
+        self._generation += 1
         for listener in (self._listener, self._mouse_listener):
             if listener is not None:
                 with contextlib.suppress(Exception):
@@ -162,6 +173,8 @@ class HoldKeyListener(QObject):
             self._down.add(token)
             fire = not self._active and bool(self._combo) and self._combo <= self._down
             self._active = self._active or fire
+            if fire and self.on_change:
+                self.on_change(True)
         if fire:
             self.pressed.emit()
 
@@ -173,6 +186,8 @@ class HoldKeyListener(QObject):
             fire = self._active and token in self._combo
             if fire:
                 self._active = False
+                if self.on_change:
+                    self.on_change(False)
         if fire:
             self.released.emit()
 
@@ -181,6 +196,8 @@ class HoldKeyListener(QObject):
             was_active = self._active
             self._down.clear()
             self._active = False
+            if was_active and self.on_change:
+                self.on_change(False)
         if was_active:
             self.released.emit()
 
@@ -188,18 +205,32 @@ class HoldKeyListener(QObject):
         try:
             from pynput import keyboard, mouse
 
+            generation = self._generation
+
             if self._combo - MOUSE_TOKENS.keys():
                 self._listener = keyboard.Listener(
-                    on_press=lambda key: self.key_down(pynput_token(key)),
-                    on_release=lambda key: self.key_up(pynput_token(key)),
+                    on_press=lambda key: (
+                        self.key_down(pynput_token(key)) if generation == self._generation else None
+                    ),
+                    on_release=lambda key: (
+                        self.key_up(pynput_token(key)) if generation == self._generation else None
+                    ),
                 )
                 self._listener.start()
             if self._combo & MOUSE_TOKENS.keys():
-                self._mouse_listener = mouse.Listener(on_click=self._on_global_click)
+                self._mouse_listener = mouse.Listener(
+                    on_click=lambda *args: (
+                        self._on_global_click(*args[:4]) if generation == self._generation else None
+                    )
+                )
                 self._mouse_listener.start()
             self.global_ok = True
         except Exception as exc:
-            self._listener = None
+            for listener in (self._listener, self._mouse_listener):
+                if listener is not None:
+                    with contextlib.suppress(Exception):
+                        listener.stop()
+            self._listener = self._mouse_listener = None
             logger.warning(f"按住播放的全局按键监听不可用，仅在本窗口聚焦时生效: {exc}")
 
     def _on_global_click(self, _x: int, _y: int, button: Any, pressed: bool) -> None:
@@ -211,6 +242,8 @@ class HoldKeyListener(QObject):
 
     @override
     def eventFilter(self, obj: QObject | None, event: QEvent | None) -> bool:
+        if self._prefer_global and self.global_ok:
+            return False
         if event is not None and event.type() in (
             QEvent.Type.MouseButtonPress,
             QEvent.Type.MouseButtonRelease,

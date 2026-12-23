@@ -300,21 +300,110 @@ def test_economy_source_shows_translation_pending_state(tmp_path):
     assert received[-1].is_final is False
 
 
-def test_subtitle_dedup_is_scoped_per_direction(tmp_path):
-    config = AppConfigModel(
-        log_dir=str(tmp_path / "logs"),
-        volc_api_key="00000000-0000-0000-0000-000000000000",
+def test_independent_callouts_keep_all_audio_chunks_in_both_directions(tmp_path):
+    pipeline = TranslationPipeline(AppConfigModel(log_dir=str(tmp_path)))
+    pipeline._player = MagicMock()
+    pipeline._play_outbound_voice = pipeline._play_inbound_voice = True
+    out, inc = Direction.OUTBOUND, Direction.INBOUND
+    pipeline._directions = {d: DirectionState(direction=d) for d in (out, inc)}
+    received = []
+    pipeline.subtitle_ready.connect(received.append)
+    for d in (out, out, inc, out):
+        pipeline._on_engine_source(d, "快撤", False)
+        pipeline._on_engine_source(d, "快撤", True)
+        pipeline._on_engine_translated(d, "Fall back!", True)
+        pipeline._on_engine_audio(d, b"aa")
+        pipeline._on_engine_audio(d, b"bb")
+    pipeline._play_outbound_voice = False
+    pipeline._on_engine_audio(out, b"muted")
+    assert [c.args[0] for c in pipeline._player.play.call_args_list] == [b"aa", b"bb"] * 4
+    finals = [entry for entry in received if entry.is_final]
+    assert [entry.direction for entry in finals] == [out, out, inc, out]
+    assert all(
+        entry.original_text == "快撤" and entry.translated_text == "Fall back!" for entry in finals
     )
-    pipeline = TranslationPipeline(config)
-    pipeline._directions[Direction.OUTBOUND] = DirectionState(direction=Direction.OUTBOUND)
-    pipeline._directions[Direction.INBOUND] = DirectionState(direction=Direction.INBOUND)
-    pipeline._play_outbound_voice = True
-    pipeline._play_inbound_voice = True
 
-    pipeline._on_engine_source(Direction.OUTBOUND, "hello", False)
-    pipeline._on_engine_translated(Direction.OUTBOUND, "same", True)
-    pipeline._on_engine_source(Direction.INBOUND, "hello", False)
-    pipeline._on_engine_translated(Direction.INBOUND, "same", True)
 
-    assert Direction.OUTBOUND not in pipeline._skip_next_audio_for
-    assert Direction.INBOUND not in pipeline._skip_next_audio_for
+def test_subtitle_latency_only_measures_matched_translations(tmp_path):
+    pipeline = TranslationPipeline(AppConfigModel(log_dir=str(tmp_path)))
+    out, inc = Direction.OUTBOUND, Direction.INBOUND
+    pipeline._directions = {d: DirectionState(direction=d) for d in (out, inc)}
+    samples = []
+    pipeline.latency_reported.connect(samples.append)
+    with patch("src.core.pipeline.time") as clock:
+        clock.monotonic.return_value = 0.0
+        pipeline._on_engine_source(out, "Go", False)
+        clock.monotonic.return_value = 0.25
+        pipeline._on_engine_source(inc, "撤", True)
+        pipeline._on_engine_source(out, "Go B", True)
+        pipeline._on_engine_translated(out, "去", False)
+        assert samples == []
+        clock.monotonic.return_value = 0.5
+        pipeline._on_engine_translated(inc, "Retreat!", True)
+        clock.monotonic.return_value = 10.5
+        pipeline._on_engine_translated(out, "去 B 点", True)
+        pipeline._on_engine_translated(out, "去 B 点", True)
+        for cancel in (pipeline._on_engine_source, pipeline._on_engine_translated):
+            pipeline._on_engine_source(out, "cancel", False)
+            cancel(out, "", True)
+            pipeline._on_engine_translated(out, "late", True)
+    assert samples == [250, 10500]
+
+
+def test_stop_channel_discards_inflight_subtitle_timer(tmp_path):
+    pipeline = TranslationPipeline(AppConfigModel(log_dir=str(tmp_path)))
+    direction = Direction.OUTBOUND
+    pipeline._directions[direction] = DirectionState(direction=direction)
+    pipeline._outbound_active = True
+    pipeline._on_engine_source(direction, "old session", False)
+    pipeline.stop_channel(direction)
+    assert pipeline._directions[direction].first_source_at is None
+    assert not pipeline._directions[direction].last_source
+
+
+def test_correction_invalidates_only_its_own_preview_and_cancel_is_not_a_final(tmp_path):
+    p = TranslationPipeline(AppConfigModel(log_dir=str(tmp_path)))
+    p._directions = {d: DirectionState(direction=d) for d in Direction}
+    p._subtitle_logger = MagicMock()
+    entries, cancellations = [], []
+    p.subtitle_ready.connect(entries.append)
+    p.subtitle_cancelled.connect(cancellations.append)
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    p._on_engine_source(game, "Push mid", False)
+    p._on_engine_translated(game, "进攻中路", False)
+    p._on_engine_source(mic, "来帮忙", False)
+    p._on_engine_translated(mic, "Help", False)
+    p._on_engine_source(game, "Do not push mid", True)
+    assert entries[-1].original_text == "Do not push mid"
+    assert entries[-1].translated_text == "…"
+    assert p._directions[mic].last_translated == "Help"
+    for cancel in (p._on_engine_source, p._on_engine_translated):
+        p._on_engine_source(game, "cancel this", False)
+        cancel(game, "", True)
+        p._on_engine_translated(game, "late", True)
+    assert cancellations == [game, game]
+    assert not any(e.is_final for e in entries)
+    p._subtitle_logger.log.assert_not_called()
+    p._on_engine_source(game, "Fall back", True)
+    p._on_engine_translated(game, "撤退", True)
+    assert entries[-1].translated_text == "撤退" and entries[-1].is_final
+    p._subtitle_logger.log.assert_called_once_with(entries[-1])
+
+
+def test_retired_volc_client_cannot_emit_text_into_restarted_session(tmp_path):
+    p = TranslationPipeline(AppConfigModel(log_dir=str(tmp_path), volc_api_key="mock"))
+    engine = VolcTranslationEngine(config=p._config, callbacks=p._engine_callbacks())
+    d = Direction.INBOUND
+    p._directions[d] = DirectionState(direction=d)
+    events = []
+    p.subtitle_ready.connect(events.append)
+    with (
+        patch("src.engines.volc.engine.VolcRuntime"),
+        patch("src.engines.volc.engine.VolcASTClient") as client,
+    ):
+        assert engine.start_direction(d)
+        old = client.call_args.kwargs
+        p.write_metrics.reset(d)
+        old["on_source_text"]("old source", True)
+        old["on_translated_text"]("old translation", True)
+        assert not events

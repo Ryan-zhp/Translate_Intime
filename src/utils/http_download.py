@@ -3,16 +3,48 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Event
 
 import httpx
 
-from src.utils import download_progress
+from src.utils import download_progress, offline
 from src.utils.logger import logger
 
 
 class DownloadError(RuntimeError):
     """The server answered, but not with the requested file."""
+
+
+class DownloadCancelledError(DownloadError):
+    """User stopped this transfer; keep the partial and don't try another mirror."""
+
+
+_cancel: ContextVar[Event | None] = ContextVar("download_cancel", default=None)
+
+
+@contextmanager
+def cancellable_download(event: Event) -> Iterator[None]:
+    """Scope cancellation to this job, never to another loader using the same URL."""
+    token = _cancel.set(event)
+    try:
+        check_cancelled()
+        yield
+    finally:
+        _cancel.reset(token)
+
+
+def manual_download() -> bool:
+    return _cancel.get() is not None
+
+
+def check_cancelled() -> None:
+    event = _cancel.get()
+    if event is not None and event.is_set():
+        raise DownloadCancelledError("下载已取消")
 
 
 class _RetryableError(Exception):
@@ -66,7 +98,9 @@ def fetch_resumable(
     the partial file. ``progress_offset``/``progress_total`` report this file as part
     of a larger multi-file download.
     """
+    offline.require_online("模型下载")
     for attempt in range(1, attempts + 1):
+        check_cancelled()
         offset = dest.stat().st_size if dest.exists() else 0
         headers = {"Range": f"bytes={offset}-"} if offset else {}
         try:
@@ -75,9 +109,10 @@ def fetch_resumable(
                 url,
                 headers=headers,
                 follow_redirects=True,
-                timeout=60.0,
+                timeout=10.0 if _cancel.get() is not None else 60.0,
                 trust_env=trust_env,
             ) as r:
+                check_cancelled()
                 if r.status_code == 416:
                     total = _range_total(r)
                     if total is not None and total == offset:
@@ -101,6 +136,7 @@ def fetch_resumable(
                 total = written + int(length) if length.isdigit() else None
                 with dest.open("ab" if resumed else "wb") as fh:
                     for chunk in r.iter_bytes(1024 * 256):
+                        check_cancelled()
                         fh.write(chunk)
                         written += len(chunk)
                         if progress_key:
@@ -121,4 +157,8 @@ def fetch_resumable(
                 f"模型下载中断，已下载 {size >> 20} MB，{delay:.0f} 秒后续传（第 {attempt} 次）: {exc}"
             )
             # Outages on these links last tens of seconds; instant retries all fail together.
-            _sleep(delay)
+            event = _cancel.get()
+            if event is None:
+                _sleep(delay)
+            elif event.wait(delay):
+                check_cancelled()

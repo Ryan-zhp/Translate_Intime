@@ -1,0 +1,20 @@
+{"id":"en01","lang":"en","text":"Don't open the door.","checks":["不要|别|不能|不许|请勿|切勿","开","门"]}
+{"id":"en02","lang":"en","text":"Two enemies on the left.","checks":["二|两|2","敌|对手","左"]}
+{"id":"en03","lang":"en","text":"Wait for me at the bridge.","checks":["等|候","我","桥"]}
+{"id":"en04","lang":"en","text":"I need more ammo.","checks":["需要|得|要|缺","弹药|子弹"]}
+{"id":"en05","lang":"en","text":"Fall back to the tower.","checks":["退|撤|回","塔"]}
+{"id":"en06","lang":"en","text":"There is a sniper on the roof.","checks":["狙击","屋顶|房顶|楼顶|天台"]}
+{"id":"en07","lang":"en","text":"We have ten seconds left.","checks":["十|10","秒","剩|还|只有"]}
+{"id":"en08","lang":"en","text":"Cover me while I reload.","checks":["掩护|保护","我","换弹|装弹|装填|上弹|重新装|换子弹"]}
+{"id":"en09","lang":"en","text":"Stay behind the wall.","checks":["墙","后"]}
+{"id":"en10","lang":"en","text":"Don't shoot the red barrel.","checks":["别|不要|不许|不能|请勿|切勿","红","桶","打|射|开枪"]}
+{"id":"zh01","lang":"zh","text":"不要走中路。","checks":["don't|do not|avoid|never|stay away|no |not to","middle|mid|center|centre"]}
+{"id":"zh02","lang":"zh","text":"右边有三个敌人。","checks":["three|3","right","enem|opponent|hostile"]}
+{"id":"zh03","lang":"zh","text":"先救队友。","checks":["save|rescue|revive|help|heal","team|ally|allies|squad","first|priority"]}
+{"id":"zh04","lang":"zh","text":"我没有子弹了。","checks":["no |out of|don't|do not|ran out|run out|without|not |haven't","bullet|ammo|ammunition|round"]}
+{"id":"zh05","lang":"zh","text":"在楼梯口等我。","checks":["stairs|stairway|staircase|stairwell","wait","me"]}
+{"id":"zh06","lang":"zh","text":"小心后面有人。","checks":["careful|watch|look out|beware|mind","behind|back|rear"]}
+{"id":"zh07","lang":"zh","text":"还有五秒就爆炸了。","checks":["five|5","second","explode|explosion|blow up|go off|detonate"]}
+{"id":"zh08","lang":"zh","text":"我们从左边绕过去。","checks":["we|let's|let us","left","around|flank|circle|bypass"]}
+{"id":"zh09","lang":"zh","text":"他们正在拆炸弹。","checks":["they","defus|disarm|deactivat|dismantl","bomb"]}
+{"id":"zh10","lang":"zh","text":"别扔烟雾弹。","checks":["don't|do not|never|stop|no |not to","smoke","throw|toss|drop|use"]}

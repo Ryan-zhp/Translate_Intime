@@ -1,0 +1,10 @@
+{"id":"route01","lang":"en","text":"Do not cross the river.","checks":["别|不要|禁止|不许|不能","河"]}
+{"id":"route02","lang":"en","text":"Cross the river now.","checks":["过|穿|渡","河","现在|马上|立刻"]}
+{"id":"route03","lang":"en","text":"Keep the left gate closed.","checks":["左","门","关|闭"]}
+{"id":"route04","lang":"en","text":"Keep the right gate open.","checks":["右","门","开"]}
+{"id":"route05","lang":"en","text":"There are two guards upstairs.","checks":["二|两|2","卫|警|守","楼上|上层"]}
+{"id":"route06","lang":"en","text":"There are three guards downstairs.","checks":["三|3","卫|警|守","楼下|下层"]}
+{"id":"route07","lang":"en","text":"Wait until the lights go out.","checks":["等","灯|光","灭|关|暗"]}
+{"id":"route08","lang":"en","text":"I cannot see the target.","checks":["不|没|无法","看|见","目标"]}
+{"id":"route09","lang":"en","text":"Meet us near the train station.","checks":["车站|火车站","我们","见|会|碰|找"]}
+{"id":"route10","lang":"en","text":"We need a medic here.","checks":["医","这","要|需"]}

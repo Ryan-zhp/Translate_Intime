@@ -15,10 +15,10 @@ from urllib.request import urlopen
 
 import numpy as np
 
-from src.utils import download_progress
+from src.utils import download_progress, offline
 from src.utils.file_integrity import matches_sha256
 from src.utils.logger import logger
-from src.utils.model_fetch import github_urls, ordered_urls
+from src.utils.model_fetch import github_urls, model_write, ordered_urls
 from src.utils.resource_paths import bundled_path, model_resource_root
 
 SILERO_VAD_URL = (
@@ -112,7 +112,13 @@ class SileroVadEngine:
         return float(np.asarray(outputs[0]).reshape(-1)[0])
 
     def _load_background(self) -> None:
-        ok = self._load()
+        # Both channels can start together. Share only files, never recurrent state.
+        try:
+            with model_write(self.model_path.parent):
+                ok = self._load()
+        except Exception as exc:
+            logger.warning(f"Silero VAD 初始化失败: {exc}")
+            ok = False
         with self._lock:
             self._available = ok
             self._failed = not ok
@@ -134,7 +140,7 @@ class SileroVadEngine:
                 return True
             except Exception as exc:
                 self._session = None
-                if downloaded:
+                if downloaded or offline.enabled():
                     logger.warning(f"Silero VAD 加载失败，回退 RMS VAD: {exc}")
                     return False
                 # A truncated file from an interrupted download would otherwise stick forever.
@@ -148,14 +154,20 @@ class SileroVadEngine:
     def _open_session(self) -> None:
         import onnxruntime as ort
 
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
         self._session = ort.InferenceSession(
             str(self.model_path),
+            sess_options=options,
             providers=["CPUExecutionProvider"],
         )
         self._input_names = {i.name for i in self._session.get_inputs()}
         self.reset()
 
     def _download_model(self) -> bool:
+        if offline.enabled():
+            return False
         self.model_path.parent.mkdir(parents=True, exist_ok=True)
         partial = self.model_path.with_name(self.model_path.name + ".part")
         key = "vad:silero"

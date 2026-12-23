@@ -63,18 +63,43 @@ def test_kokoro_info_line() -> None:
     assert "内存" in info
 
 
-def test_offline_model_dialog_default_selection() -> None:
-    import sys
+def test_automatic_model_tracks_input_language_without_overriding_fixed_choices() -> None:
+    from src.engines.pipeline.model_catalog import (
+        SENSEVOICE,
+        ZIPFORMER_EN,
+        ZIPFORMER_ZH_EN,
+        resolve_asr_model,
+    )
+    from src.engines.pipeline.model_sources import asr_source
 
-    from PyQt6.QtWidgets import QApplication
+    for language, model in [
+        ("en", ZIPFORMER_EN),
+        ("zh", ZIPFORMER_ZH_EN),
+        ("ja", SENSEVOICE),
+        ("ko", SENSEVOICE),
+    ]:
+        assert resolve_asr_model("auto", language) == model
+        assert resolve_asr_model("faster-whisper-medium", language) == "faster-whisper-medium"
+        source = asr_source(model)
+        assert source and source.manifest and source.path.name == model
+        assert source.size_mb == round(source.manifest.size / 1_000_000)
+    whisper = asr_source("faster-whisper-medium")
+    assert whisper and whisper.path.name == "faster-whisper-medium"
 
-    app = QApplication.instance() or QApplication(sys.argv)
-    _ = app  # keep ref
 
-    from src.gui.offline_model_dialog import OfflineModelDialog
+def test_check_model_files_is_read_only_and_detects_corruption(tmp_path):
+    import hashlib
 
-    dlg = OfflineModelDialog()
-    assert dlg.selected_nllb_model_id() == recommended_nllb_option().id
+    from src.engines.pipeline.model_sources import ModelSource, check_model_files
+    from src.utils.model_fetch import ModelFile, RepoManifest
 
-    dlg2 = OfflineModelDialog(current_model_id="mijuanlo/nllb-200-distilled-1.3B-int8-ct2")
-    assert dlg2.selected_nllb_model_id() == ("mijuanlo/nllb-200-distilled-1.3B-int8-ct2")
+    item = ModelFile("model.bin", 4, hashlib.sha256(b"good").hexdigest())
+    manifest = RepoManifest("example/model", "fixed", (item,))
+    source = ModelSource("test", "", (), tmp_path, manifest=manifest)
+    assert check_model_files(source) == "缺少文件"
+    model = tmp_path / item.path
+    model.write_bytes(b"good")
+    assert check_model_files(source) == "文件已校验"
+    model.write_bytes(b"oops")
+    assert check_model_files(source) == "校验失败"
+    assert list(tmp_path.iterdir()) == [model]

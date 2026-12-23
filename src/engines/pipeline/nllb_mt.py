@@ -8,8 +8,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from src.engines.pipeline.callouts import translate_callout
+from src.engines.pipeline.cpu_budget import cpu_budget
 from src.engines.pipeline.model_catalog import nllb_option_by_id
 from src.engines.pipeline.model_manifests import NLLB
+from src.utils import offline
 from src.utils.logger import logger
 from src.utils.resource_paths import model_resource_root
 
@@ -137,6 +140,8 @@ class NllbCt2Mt:
             if not self._failed:
                 self.start_loading()
             return None
+        if callout := translate_callout(text, source_lang[:2].lower(), target_lang[:2].lower()):
+            return callout
         try:
             return self._translate_locked(text, src_code=src, tgt_code=tgt)
         except Exception as exc:
@@ -202,7 +207,7 @@ class NllbCt2Mt:
                 logger.info(_LICENSE_NOTE)
             logger.info(f"NLLB 已就绪: {self._model_id} ({self._device}/{self._compute_type})")
         else:
-            logger.warning("NLLB 不可用，将尝试 Argos / MyMemory 回退（若已配置）")
+            logger.warning("NLLB 不可用，后备翻译取决于当前引擎设置")
 
     def _load(self) -> bool:
         try:
@@ -253,10 +258,13 @@ class NllbCt2Mt:
             str(self._cache_dir),
             device=device,
             compute_type=compute_type,
+            **({"intra_threads": cpu_budget().mt} if device == "cpu" else {}),
         )
         # 模型已在本地时, 从本地目录加载 tokenizer, 避免网络请求。
         # NLLB 推理走 CTranslate2，不需要 PyTorch；屏蔽 transformers 的误导告警。
         ready = self._model_files_ready()
+        if offline.enabled() and not ready:
+            raise offline.OfflineError("本地分词器不可用")
         tok_source = str(self._cache_dir) if ready else TOKENIZER_ID
         kwargs: dict[str, Any] = {"local_files_only": ready}
         with warnings.catch_warnings():
@@ -319,6 +327,9 @@ class NllbCt2Mt:
         manifest = NLLB.get(self._model_id)
         if manifest is not None and manifest.ready(self._cache_dir):
             return True
+        if offline.enabled():
+            logger.warning("离线模式：NLLB 文件缺失或校验失败")
+            return False
         if manifest is None or not self._auto_download:
             # A model the user placed there by hand cannot be checked against a manifest.
             if self._model_files_ready():

@@ -88,7 +88,7 @@ def test_clear_queue_interrupts_segment_between_write_chunks(monkeypatch) -> Non
     one_second = b"\x00\x10" * 16000
 
     player.play(one_second)
-    generation, data = player._queue.get_nowait()
+    generation, data, _ = player._queue.get_nowait()
     completed = player._play_immediate(data, generation)
 
     assert completed is False
@@ -101,13 +101,14 @@ def test_stale_queued_segment_is_skipped_by_playback_loop(monkeypatch) -> None: 
     played = MagicMock(return_value=True)
     monkeypatch.setattr(player, "_play_immediate", played)
     monkeypatch.setattr(player, "_close_stream", lambda: None)
-    player._queue.put_nowait((player._generation, b"\x00\x00"))
+    player.play(b"\x00\x00")
     player._generation += 1
-
-    player._running = False
+    player.play(b"\x01\x01")
+    played.side_effect = lambda *_: setattr(player, "_running", False)
     player._playback_loop()
 
-    played.assert_not_called()
+    played.assert_called_once()
+    assert played.call_args.args[0] == b"\x01\x01"
 
 
 def test_audio_queued_after_stop_is_dropped(monkeypatch) -> None:  # noqa: ANN001

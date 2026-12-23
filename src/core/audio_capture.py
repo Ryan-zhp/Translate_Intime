@@ -16,7 +16,9 @@ from typing import Any
 
 import numpy as np
 
+from src.audio.application_capture import ApplicationStream, ApplicationTarget
 from src.core.exceptions import EngineRuntimeError
+from src.core.mic_control import MicControl
 from src.models.enums import Direction
 from src.models.internal import AudioChunk
 from src.utils.audio_utils import StreamResampler
@@ -34,7 +36,7 @@ class AudioCapture:
     def __init__(
         self,
         direction: Direction,
-        device: int | str | None,
+        device: int | str | ApplicationTarget | None,
         sample_rate: int = 16000,
         channels: int = 1,
     ) -> None:
@@ -50,12 +52,15 @@ class AudioCapture:
         self._thread: threading.Thread | None = None
         self._pyaudio: Any | None = None
         self._stream: Any | None = None
+        self._application: ApplicationStream | None = None
         self._audio_stream: Any | None = None
-        self._raw: Queue[bytes] = Queue(maxsize=_RAW_QUEUE_MAX)
+        self.mic_control: MicControl | None = None
+        self._raw: Queue[tuple[int, bytes]] = Queue(maxsize=_RAW_QUEUE_MAX)
         self._device_channels = channels
         self._resampler: StreamResampler | None = None
         # Optional low-latency sink (e.g. Volc). When set, PCM bypasses the Qt tick queue.
         self.on_pcm: Callable[[bytes], None] | None = None
+        self.on_held_pcm: Callable[[bytes, int], None] | None = None
         self.on_error: Callable[[Exception], None] | None = None
 
     def list_devices(self) -> list[dict[str, Any]]:
@@ -103,7 +108,22 @@ class AudioCapture:
                 # Must be True before spawning the Pulse/WASAPI poll thread,
                 # otherwise _poll_stream_loop sees False and exits immediately.
                 self._running = True
-                if isinstance(self.device, str):
+                if isinstance(self.device, ApplicationTarget):
+                    if self.direction != Direction.INBOUND or (self.sample_rate, self.channels) != (
+                        16000,
+                        1,
+                    ):
+                        raise ValueError("应用采集仅支持 16 kHz 单声道游戏声音")
+                    self._application = ApplicationStream(self.device)
+                    self._application.open()
+                    self._thread = threading.Thread(
+                        target=self._application_pump,
+                        args=(self._application,),
+                        name="capture-application",
+                        daemon=True,
+                    )
+                    self._thread.start()
+                elif isinstance(self.device, str):
                     self._start_stream_backend()
                 else:
                     self._start_pyaudio_backend()
@@ -170,14 +190,32 @@ class AudioCapture:
         last_data = time.monotonic()
         while self._running:
             try:
-                raw = self._raw.get(timeout=0.5)
+                stamp, raw = self._raw.get(timeout=0.5)
             except Empty:
                 if self._running and time.monotonic() - last_data > _STALL_SECONDS:
                     self._fail(OSError("音频设备无数据（可能已拔出或被系统禁用）"))
                     return
                 continue
             last_data = time.monotonic()
-            self._emit_pcm(self._to_target_format(raw))
+            self._deliver_input(stamp, raw)
+
+    def _deliver_input(self, stamp: int, raw: bytes) -> None:
+        control = self.mic_control
+        if control is not None:
+            if control.closed:
+                return
+            if problem := control.failure():
+                self._fail(OSError(problem))
+                return
+            if not stamp or stamp != control.stamp():
+                # Do not feed private audio to the stateful resampler either.
+                if self._resampler is not None:
+                    self._to_target_format(bytes(len(raw)))
+                self._emit_pcm(b"")  # release edge, not speech
+                return
+        pcm = self._to_target_format(raw)
+        if control is None or stamp == control.stamp():
+            self._emit_pcm(pcm, stamp)
 
     def _to_target_format(self, raw: bytes) -> bytes:
         if self._device_channels == self.channels and self._resampler is None:
@@ -196,10 +234,23 @@ class AudioCapture:
             with contextlib.suppress(Exception):
                 self.on_error(exc)
 
+    def _application_pump(self, stream: ApplicationStream) -> None:
+        size = self.sample_rate * CHUNK_DURATION_MS // 1000 * 2
+        while self._running and self._application is stream:
+            try:
+                pcm = stream.read(size)
+            except Exception as exc:
+                if self._running and self._application is stream:
+                    self._fail(exc)
+                return
+            if self._running and self._application is stream:
+                self._emit_pcm(pcm)
+
     def _start_stream_backend(self) -> None:
         from src.audio.stream import AudioStream
 
         chunk_size = max(256, int(self.sample_rate * CHUNK_DURATION_MS / 1000))
+        assert isinstance(self.device, str)
         self._audio_stream = AudioStream(
             device=self.device,
             sample_rate=self.sample_rate,
@@ -217,6 +268,8 @@ class AudioCapture:
     def _poll_stream_loop(self) -> None:
         assert self._audio_stream is not None
         while self._running:
+            control = self.mic_control
+            stamp = control.stamp(CHUNK_DURATION_MS / 1000) if control is not None else 1
             try:
                 samples = self._audio_stream.read_chunk()
             except Exception as exc:
@@ -228,13 +281,23 @@ class AudioCapture:
                 _time.sleep(0.005)
                 continue
             pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16).tobytes()
-            self._emit_pcm(pcm)
+            if control is not None:
+                if problem := control.failure():
+                    self._fail(OSError(problem))
+                    return
+                if not stamp or stamp != control.stamp():
+                    self._emit_pcm(b"")
+                    continue
+            self._emit_pcm(pcm, stamp)
 
-    def _emit_pcm(self, pcm: bytes) -> None:
+    def _emit_pcm(self, pcm: bytes, stamp: int = 0) -> None:
         """Deliver PCM to low-latency sink and/or the tick queue."""
-        if self.on_pcm is not None:
+        if self.on_held_pcm is not None or self.on_pcm is not None:
             try:
-                self.on_pcm(pcm)
+                if self.on_held_pcm is not None:
+                    self.on_held_pcm(pcm, stamp)
+                elif self.on_pcm is not None:
+                    self.on_pcm(pcm)
             except Exception as exc:
                 logger.debug(f"on_pcm sink failed ({self.direction.value}): {exc}")
             return
@@ -264,10 +327,15 @@ class AudioCapture:
             with contextlib.suppress(Exception):
                 self._pyaudio.terminate()
             self._pyaudio = None
+        if self._application is not None:
+            self._application.interrupt()
         if self._thread is not None:
             if self._thread is not threading.current_thread():
                 self._thread.join(timeout=2.0)
             self._thread = None
+        if self._application is not None:
+            self._application.close()
+            self._application = None
         if self._audio_stream is not None:
             with contextlib.suppress(Exception):
                 self._audio_stream.close()
@@ -282,15 +350,23 @@ class AudioCapture:
     ) -> tuple[bytes | None, int]:
         import pyaudio
 
-        del frame_count, time_info, status_flags
+        del frame_count, status_flags
+        control = self.mic_control
+        stamp = 1
+        if control is not None:
+            adc = time_info.get("input_buffer_adc_time", 0)
+            delay = time_info.get("current_time", 0) - adc if adc > 0 else 0
+            stamp = control.stamp(max(CHUNK_DURATION_MS / 1000, delay))
+            if not stamp:
+                in_data = bytes(len(in_data))
         # Real-time thread: VAD/AEC/engine work here would cause input overflows.
         try:
-            self._raw.put_nowait(in_data)
+            self._raw.put_nowait((stamp, in_data))
         except Full:
             with contextlib.suppress(Empty):
                 self._raw.get_nowait()
             with contextlib.suppress(Full):
-                self._raw.put_nowait(in_data)
+                self._raw.put_nowait((stamp, in_data))
         return (None, pyaudio.paContinue)
 
     def get_chunks(self) -> list[AudioChunk]:

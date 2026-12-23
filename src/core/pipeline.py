@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from src.audio.application_capture import ApplicationTarget
 from src.audio.session_ducker import Mode as DuckerMode
 from src.audio.session_ducker import SessionDucker
 from src.core.audio_capture import AudioCapture
@@ -21,6 +22,8 @@ from src.core.echo_canceller import (
     PlaybackReference,
 )
 from src.core.exceptions import EngineLoadError
+from src.core.latency import AudioTrace, WriteMetrics
+from src.core.mic_control import MicControl, mic_problem
 from src.core.speech_gate import SpeechGate
 from src.core.volc_engine import resolve_volc_credentials
 from src.engines.base import EngineCallbacks, EngineMode, TranslationEngine
@@ -29,6 +32,7 @@ from src.models.config import AppConfigModel
 from src.models.enums import Direction, LanguageCode, SessionStatus
 from src.models.session import TranslationSession
 from src.models.subtitle import SubtitleEntry
+from src.utils import offline
 from src.utils.logger import SubtitleLogger, configure_logging, logger
 from src.utils.resource_paths import resolve_log_dir
 
@@ -43,13 +47,22 @@ class DirectionState:
     last_text: str = ""
     last_source: str = ""
     last_translated: str = ""
-    utterance_started_at: float = 0.0
+    first_source_at: float | None = None
+    cancelled: bool = False
+
+    def clear_text(self) -> None:
+        self.last_text = ""
+        self.last_source = ""
+        self.last_translated = ""
+        self.first_source_at = None
+        self.cancelled = False
 
 
 class TranslationPipeline(QObject):
     """Real-time dual-channel translation with pluggable engines (volc / economy)."""
 
     subtitle_ready = pyqtSignal(SubtitleEntry)
+    subtitle_cancelled = pyqtSignal(object)  # Direction; discard draft only
     status_changed = pyqtSignal(str)
     engine_status_changed = pyqtSignal(str, str, str)  # direction, engine_type, status
     latency_reported = pyqtSignal(int)
@@ -67,7 +80,12 @@ class TranslationPipeline(QObject):
         self._capture_outbound: AudioCapture | None = None
         self._capture_inbound: AudioCapture | None = None
         self._player: AudioPlayer | None = None
+        self._mic: MicControl | None = None
+        self._monitor: AudioPlayer | None = None
+        self._held_sequence = 0
+        self._mic_output_lock = threading.Lock()
         self._directions: dict[Direction, DirectionState] = {}
+        self.write_metrics = WriteMetrics()
         self._subtitle_logger = SubtitleLogger(
             resolve_log_dir(config.log_dir),
             enabled=config.transcript_logging_enabled,
@@ -84,7 +102,7 @@ class TranslationPipeline(QObject):
         self._output_device: int | str | None = None
         self._loopback_device: int | str | None = None
         # Device the running game channel really captures; callers may reset _loopback_device.
-        self._inbound_loopback: int | str | None = None
+        self._inbound_loopback: int | str | ApplicationTarget | None = None
         # Game audio keeps flowing during TTS only after the feedback check fully ran.
         self._inbound_route_checked = False
         self._vad_outbound: SpeechGate | None = None
@@ -125,17 +143,6 @@ class TranslationPipeline(QObject):
             Direction.OUTBOUND: 0.0,
             Direction.INBOUND: 0.0,
         }
-        # 文本去重：8 秒内连续相同译文只播放一次
-        self._last_played_text: dict[Direction, str] = {
-            Direction.OUTBOUND: "",
-            Direction.INBOUND: "",
-        }
-        self._last_played_at: dict[Direction, float] = {
-            Direction.OUTBOUND: 0.0,
-            Direction.INBOUND: 0.0,
-        }
-        self._text_dedup_window_sec: float = 8.0
-        self._skip_next_audio_for: set[Direction] = set()
         # 保护 buffer 写入的锁（on_pcm 在录音线程被调用）
         self._feedback_buffer_lock = threading.Lock()
 
@@ -187,6 +194,13 @@ class TranslationPipeline(QObject):
     def can_start(self) -> tuple[bool, str]:
         """Whether a channel may be started under the current engine mode."""
         mode = self.mode
+        if offline.enabled():
+            from src.engines.pipeline.offline_resources import check_settings
+
+            try:
+                check_settings(self._config)
+            except offline.OfflineError as exc:
+                return False, str(exc)
         if mode == "economy":
             from src.engines.pipeline.engine import (
                 economy_asr_requires_dashscope,
@@ -224,15 +238,64 @@ class TranslationPipeline(QObject):
 
     def close_engine(self) -> None:
         if self._engine is not None:
+            for direction in Direction:
+                self.write_metrics.reset(direction)
             with contextlib.suppress(Exception):
                 self._engine.close()
             self._engine = None
+
+    def preload_local(self, cfg: AppConfigModel) -> None:
+        """Channel worker only. Never create a transport or start capture to warm weights."""
+        from src.core.model_management import local_directions, selected_sources
+        from src.engines.pipeline.engine import EconomyPipelineEngine
+
+        if (
+            self.active_channels()
+            or self.loading_models
+            or (self._engine and self._engine.active_directions)
+        ):
+            raise ValueError("请等待通道停止或模型加载完成")
+        directions = local_directions(cfg)
+        for source in selected_sources(cfg):
+            if not source.manifest or not source.manifest.ready(source.path):
+                raise ValueError(f"请先下载或修复 {source.title}")
+        if offline.enabled() and cfg.economy_mt_backend != "nllb":
+            raise ValueError("离线模式仅支持 NLLB")
+        self._config = cfg
+        if isinstance(self._engine, EconomyPipelineEngine) and not self._engine.preloaded:
+            self.close_engine()
+        engine = self._ensure_engine()
+        if not isinstance(engine, EconomyPipelineEngine):
+            raise ValueError("本地引擎不可用")
+        engine.preload_local(directions)
+
+    @property
+    def local_engine(self) -> bool:
+        return self._engine is not None and self._engine.engine_id == "economy"
+
+    @property
+    def preloaded(self) -> bool:
+        return bool(getattr(self._engine, "preloaded", False))
+
+    def inference_summary(self) -> str:
+        metrics = getattr(self._engine, "inference", None)
+        return str(metrics.summary()) if metrics else ""
+
+    def release_idle_engine(self) -> bool:
+        if not self.local_engine or self.active_channels() or self.loading_models:
+            return False
+        if self._engine is None or self._engine.active_directions:
+            return False
+        self.close_engine()
+        return True
 
     def _engine_callbacks(self) -> EngineCallbacks:
         return EngineCallbacks(
             on_source_text=self._on_engine_source,
             on_translated_text=self._on_engine_translated,
             on_audio=self._on_engine_audio,
+            write_metrics=self.write_metrics,
+            on_traced_audio=self._on_engine_audio,
             on_error=self._on_engine_error,
             on_status=lambda msg: self.log_message.emit(msg),
             on_usage=lambda src, payload: self.usage_reported.emit(src, payload),
@@ -248,7 +311,16 @@ class TranslationPipeline(QObject):
     def _engine_signature(self) -> tuple[tuple[str, str], ...]:
         """Settings baked into the economy engine's backends at construction."""
         data = self._config.model_dump(mode="json")
-        keys = sorted(k for k in data if k.startswith("economy_") or k == "device_preference")
+        shared = {
+            "model_dir",
+            "device_preference",
+            "hotwords",
+            "glossary",
+            "vad_game_enabled",
+            "source_language",
+            "target_language",
+        }
+        keys = sorted(k for k in data if k.startswith("economy_") or k in shared)
         return tuple((k, repr(data[k])) for k in keys)
 
     def _ensure_engine(self) -> TranslationEngine:
@@ -277,18 +349,19 @@ class TranslationPipeline(QObject):
         play_outbound_voice: bool = False,
         play_inbound_voice: bool = False,
         force_local: bool = False,
+        application: ApplicationTarget | None = None,
     ) -> None:
         del force_local
         self._input_device = input_device
         self._output_device = output_device
         self._loopback_device = loopback_device
-        self._play_outbound_voice = play_outbound_voice
-        self._play_inbound_voice = play_inbound_voice
 
         if outbound and not self._outbound_active:
             self.start_channel(Direction.OUTBOUND, play_voice=play_outbound_voice)
         if inbound and not self._inbound_active:
-            self.start_channel(Direction.INBOUND, play_voice=play_inbound_voice)
+            self.start_channel(
+                Direction.INBOUND, play_voice=play_inbound_voice, application=application
+            )
 
     def start_channel(
         self,
@@ -296,6 +369,8 @@ class TranslationPipeline(QObject):
         *,
         play_voice: bool | None = None,
         force_local: bool = False,
+        application: ApplicationTarget | None = None,
+        mic_control: MicControl | None = None,
     ) -> None:
         del force_local
         if direction == Direction.OUTBOUND and self._outbound_active:
@@ -303,13 +378,54 @@ class TranslationPipeline(QObject):
         if direction == Direction.INBOUND and self._inbound_active:
             return
 
-        opening_session = not self._outbound_active and not self._inbound_active
+        if direction == Direction.INBOUND:
+            if self._config.capture_backend == "application" and not isinstance(
+                application, ApplicationTarget
+            ):
+                raise EngineLoadError("请刷新应用并选择要捕获的播放源。")
+            if application is not None and self._config.capture_backend != "application":
+                raise EngineLoadError("游戏捕获方式已变更，请重新启动通道。")
 
-        if play_voice is not None:
-            if direction == Direction.OUTBOUND:
-                self._play_outbound_voice = play_voice
-            else:
-                self._play_inbound_voice = play_voice
+        outbound = direction == Direction.OUTBOUND
+        direct = outbound and self._config.mic_mode == "direct"
+        exclusive_output = (
+            (direct or self._config.monitor_device is not None)
+            if outbound
+            else (
+                self._outbound_active
+                and self._mic is not None
+                and (self._mic.mode == "direct" or self._monitor is not None)
+            )
+        )
+        game_voice = (self._inbound_active and self._play_inbound_voice) if outbound else play_voice
+        if exclusive_output and game_voice:
+            raise EngineLoadError(
+                "原声直通和耳返需要独立输出，请关闭游戏语音输出，仅保留游戏字幕。"
+            )
+        if outbound:
+            if problem := mic_problem(self._config):
+                raise EngineLoadError(problem)
+            if mic_control is None:
+                mic_control = MicControl(self._config.mic_mode)
+            if mic_control.mode != self._config.mic_mode or mic_control.closed:
+                raise EngineLoadError("麦克风启动已取消或模式已变更。")
+            if exclusive_output:
+                if self._output_device != self._config.output_device or not play_voice:
+                    raise EngineLoadError("请重新确认虚拟声卡和语音输出。")
+                self._check_mic_routes(self._inbound_loopback)
+        if (
+            not direct
+            and self.mode == "economy"
+            and ((outbound and self._config.mic_mode == "hold") or application is not None)
+        ):
+            from src.engines.pipeline.engine import resolve_economy_asr_backend
+
+            if resolve_economy_asr_backend(self._config) == "live_captions":
+                raise EngineLoadError(
+                    "Windows 实时字幕自行采集系统音频，不能用于按住翻译或指定应用。请改用接收音频的 ASR。"
+                )
+
+        opening_session = not self._outbound_active and not self._inbound_active
 
         if direction == Direction.OUTBOUND:
             self._directions.setdefault(
@@ -330,16 +446,22 @@ class TranslationPipeline(QObject):
                 ),
             )
 
-        ok, reason = self.can_start()
+        ok, reason = (True, "") if direct else self.can_start()
         if not ok:
             raise EngineLoadError(reason)
 
         mode = self.mode
         label = "麦克风" if direction == Direction.OUTBOUND else "游戏字幕"
-        engine_label = "火山同传" if mode == "volc" else "经济模式"
+        engine_label = "原声直通" if direct else ("火山同传" if mode == "volc" else "经济模式")
         self.log_message.emit(f"正在连接{engine_label}（{label}）…")
 
-        engine = self._ensure_engine()
+        engine = None if direct else self._ensure_engine()
+        if play_voice is not None:
+            if direction == Direction.OUTBOUND:
+                self._play_outbound_voice = play_voice
+            else:
+                self._play_inbound_voice = play_voice
+
         voice = (
             self._play_outbound_voice
             if direction == Direction.OUTBOUND
@@ -350,7 +472,10 @@ class TranslationPipeline(QObject):
         ducker_created = False
         previous_loopback = self._loopback_device
         try:
-            if not engine.start_direction(direction, play_voice=voice):
+            if outbound:
+                self._mic = mic_control
+                self._held_sequence = 0
+            if engine is not None and not engine.start_direction(direction, play_voice=voice):
                 if mode == "volc":
                     hint = "请检查 API Key / 网络。"
                 else:
@@ -364,10 +489,19 @@ class TranslationPipeline(QObject):
 
             if direction == Direction.OUTBOUND:
                 self._validate_feedback_routes(Direction.OUTBOUND)
-                self._vad_outbound_filters = bool(getattr(self._config, "vad_enabled", True))
-                self._vad_outbound = self._make_vad(
-                    "mic",
-                    force=bool(self._play_outbound_voice),
+                assert mic_control is not None
+                if mic_control.closed:
+                    raise EngineLoadError("麦克风启动已取消。")
+                self._vad_outbound_filters = (
+                    mic_control.mode == "continuous" and self._config.vad_enabled
+                )
+                self._vad_outbound = (
+                    None
+                    if mic_control.mode != "continuous"
+                    else self._make_vad(
+                        "mic",
+                        force=bool(self._play_outbound_voice),
+                    )
                 )
                 capture = AudioCapture(
                     Direction.OUTBOUND,
@@ -376,16 +510,25 @@ class TranslationPipeline(QObject):
                     channels=1,
                 )
                 self._capture_outbound = capture
-                capture.on_pcm = lambda pcm: self._engine_direct_pcm(Direction.OUTBOUND, pcm)
-                capture.on_error = lambda exc: self._on_capture_error(Direction.OUTBOUND, exc)
+                capture.mic_control = mic_control
+                if mic_control.mode == "hold":
+                    capture.on_held_pcm = lambda pcm, stamp: self._mic_pcm(mic_control, pcm, stamp)
+                else:
+                    capture.on_pcm = lambda pcm: self._mic_pcm(mic_control, pcm)
+                capture.on_error = lambda exc: self._mic_failure(mic_control, exc)
             else:
-                loopback = self._resolve_loopback_device()
-                self._loopback_device = loopback
-                self._validate_feedback_routes(Direction.INBOUND)
+                if application is not None:
+                    self._inbound_feedback_route = False
+                    self._inbound_route_checked = True
+                else:
+                    self._loopback_device = self._resolve_loopback_device()
+                    self._validate_feedback_routes(Direction.INBOUND)
+                if exclusive_output:
+                    self._check_mic_routes(application or self._loopback_device)
                 self._vad_inbound = self._make_vad("game")
                 capture = AudioCapture(
                     Direction.INBOUND,
-                    loopback,
+                    application or self._loopback_device,
                     sample_rate=16000,
                     channels=1,
                 )
@@ -407,10 +550,21 @@ class TranslationPipeline(QObject):
                 # 真实播放时长反馈：用每段"wall clock"延长麦克风静音窗口
                 # 解决 TTS 多段累积下静音窗口不足的问题
                 self._player.on_segment_finished = self._on_tts_segment_finished
+                self._player.on_error = self._output_failure
+                if direct:
+                    self._player.live_input = True
+                if direct or (outbound and self._config.monitor_device is not None):
+                    self._player.pin_output()
                 self._player.start()
+            if outbound and self._config.monitor_device is not None:
+                assert mic_control is not None
+                self._monitor = AudioPlayer(self._config.monitor_device)
+                self._monitor.on_error = lambda exc: self._mic_failure(mic_control, exc)
+                self._monitor.pin_output()
+                self._monitor.start()
             self._refresh_outbound_echo_route()
 
-            if voice:
+            if voice and not direct:
                 ducker_created = self._ducker is None
                 self._ensure_ducker()
                 self._refresh_ducker_config()
@@ -444,8 +598,13 @@ class TranslationPipeline(QObject):
             self._outbound_active = True
         else:
             self._inbound_active = True
-            self._inbound_loopback = self._loopback_device
-            self.log_message.emit(f"游戏声音捕获设备：{self._loopback_device!r}")
+            self._inbound_loopback = application or self._loopback_device
+            if application is not None:
+                self.log_message.emit(
+                    f"游戏声音：指定应用（{application.backend} #{application.identifier}）"
+                )
+            else:
+                self.log_message.emit(f"游戏声音捕获设备：{self._loopback_device!r}")
 
         self.log_message.emit(f"{engine_label}已就绪（{label}）")
         if mode == "economy" and reason:
@@ -479,7 +638,7 @@ class TranslationPipeline(QObject):
     def _rollback_channel_start(
         self,
         direction: Direction,
-        engine: TranslationEngine,
+        engine: TranslationEngine | None,
         *,
         capture: AudioCapture | None,
         player_created: bool,
@@ -487,6 +646,10 @@ class TranslationPipeline(QObject):
         previous_loopback: int | str | None,
     ) -> None:
         """Release only resources allocated by a failed channel start."""
+        if direction == Direction.OUTBOUND:
+            if player_created:
+                self._play_outbound_voice = False
+            self._close_mic()
         if capture is not None:
             with contextlib.suppress(Exception):
                 capture.stop()
@@ -521,12 +684,16 @@ class TranslationPipeline(QObject):
                 self._ducker.close()
             self._ducker = None
 
-        with contextlib.suppress(Exception):
-            engine.stop_direction(direction)
+        if engine is not None:
+            with contextlib.suppress(Exception):
+                engine.stop_direction(direction)
 
     @property
     def subtitle_log_path(self) -> Path:
         return self._subtitle_logger.get_recent_path()
+
+    def set_transcript_logging(self, enabled: bool) -> None:
+        self._subtitle_logger.enabled = enabled
 
     def log_typed_translation(self, original: str, translated: str) -> None:
         self._subtitle_logger.log_typed(original, translated)
@@ -602,6 +769,9 @@ class TranslationPipeline(QObject):
             if self._inbound_active and direction == Direction.OUTBOUND
             else self._loopback_device
         )
+        if isinstance(loopback, ApplicationTarget):
+            self._inbound_route_checked = True
+            return
         try:
             from src.audio.device_guard import (
                 is_process_exclude_capture,
@@ -642,11 +812,7 @@ class TranslationPipeline(QObject):
         open_ms = int(getattr(self._config, "vad_open_ms", 80) or 80)
         hangover_ms = int(getattr(self._config, "vad_hangover_ms", 600) or 600)
         backend = getattr(self._config, "vad_backend", "auto") or "auto"
-        preroll_ms = int(getattr(self._config, "vad_preroll_ms", 300) or 300)
-        # 游戏字幕场景强制 RMS VAD: 游戏声音是混合音频 (BGM/音效/对话),
-        # Silero VAD 只检测人声, 对 BGM 和音效 prob=0 会导致全部音频被拦截.
-        if profile == "game":
-            backend = "rms"
+        preroll_ms = self._config.vad_preroll_ms
         return SpeechGate(
             profile=profile,
             sensitivity=str(sens),
@@ -677,7 +843,13 @@ class TranslationPipeline(QObject):
         if direction == Direction.INBOUND and not self._inbound_active:
             return
 
-        if self._engine is not None:
+        direct = (
+            direction == Direction.OUTBOUND and self._mic is not None and self._mic.mode == "direct"
+        )
+        if direction == Direction.OUTBOUND:
+            self._close_mic()
+        self.write_metrics.reset(direction)
+        if self._engine is not None and not direct:
             with contextlib.suppress(Exception):
                 self._engine.stop_direction(direction)
 
@@ -707,9 +879,7 @@ class TranslationPipeline(QObject):
 
         dp = self._directions.get(direction)
         if dp is not None:
-            dp.last_text = ""
-            dp.last_source = ""
-            dp.last_translated = ""
+            dp.clear_text()
 
         other_wants = (self._outbound_active and self._play_outbound_voice) or (
             self._inbound_active and self._play_inbound_voice
@@ -765,12 +935,103 @@ class TranslationPipeline(QObject):
         self.status_changed.emit("stopped")
         logger.info("Translation session stopped")
 
+    def _check_mic_routes(self, loopback: int | str | ApplicationTarget | None) -> None:
+        from src.audio.device_guard import shares_physical_output_path
+
+        cfg = self._config
+        devices = {d["index"]: d["name"] for d in AudioPlayer.list_devices()}
+        routes = (
+            (cfg.output_device, cfg.output_device_name),
+            (cfg.monitor_device, cfg.monitor_device_name),
+        )
+        for device, name in routes:
+            if device is not None and (not name or devices.get(device) != name):
+                raise EngineLoadError("输出设备已变化，请刷新并重新确认虚拟声卡和耳机。")
+        if loopback is None or isinstance(loopback, ApplicationTarget):
+            return
+        capture_name = self._device_name(loopback, kind="input")
+        for device, name in routes:
+            if device is not None and (
+                str(loopback) == f"{device}.monitor"
+                or shares_physical_output_path(
+                    output_name=name,
+                    output_device=device,
+                    loopback_name=capture_name,
+                    loopback_device=loopback,
+                )
+            ):
+                raise EngineLoadError(
+                    "游戏字幕正在回采麦克风输出或耳返，请改选指定应用或独立设备。"
+                )
+
+    def silence_mic(self) -> None:
+        """Fail closed now, without waiting for the serial channel worker or audio driver."""
+        control = self._mic
+        if control is None:
+            return
+        control.close()
+        with self._mic_output_lock:
+            if self._play_outbound_voice and self._player is not None:
+                self._player.discard_pending(preserve_game=True)
+            if self._monitor is not None:
+                self._monitor.discard_pending()
+
+    def _close_mic(self) -> None:
+        self.silence_mic()
+        if self._monitor is not None:
+            self._monitor.stop()
+            self._monitor = None
+        with self._feedback_buffer_lock:
+            self._feedback_buffers[Direction.OUTBOUND].clear()
+            self._feedback_buffer_bytes[Direction.OUTBOUND] = 0
+        if self._mic and self._mic.mode != "direct" and self._engine:
+            abort = getattr(self._engine, "abort_microphone", None)
+            if abort is not None:
+                abort()
+
+    def _mic_failure(self, control: MicControl, exc: Exception) -> None:
+        if self._mic is control and not control.closed:
+            self._on_capture_error(Direction.OUTBOUND, exc)
+
+    def _output_failure(self, exc: Exception) -> None:
+        if self._play_outbound_voice and self._mic:
+            self._mic_failure(self._mic, exc)
+        if self._play_inbound_voice:
+            self._on_capture_error(Direction.INBOUND, exc)
+
+    def _mic_pcm(self, control: MicControl, pcm: bytes, stamp: int = 0) -> None:
+        if self._mic is not control or control.closed or not self._outbound_active:
+            return
+        if control.mode == "direct":
+            with self._mic_output_lock:
+                if self._player is not None and not control.closed:
+                    self._player.play(pcm)
+            return
+        if control.mode == "hold":
+            sequence = stamp if pcm and stamp == control.stamp() else 0
+            if self._held_sequence and sequence != self._held_sequence:
+                finish = getattr(self._engine, "finish_utterance", None)
+                if finish is not None:
+                    finish(Direction.OUTBOUND)
+            self._held_sequence = sequence
+            if not sequence:
+                return
+            # An explicit press replaces VAD/preroll, never replay buffered mic data.
+            if self._aec is not None:
+                pcm = self._aec.process(pcm, time.monotonic()).pcm
+            if pcm and self._engine is not None and sequence == control.stamp():
+                self._engine.send_pcm(Direction.OUTBOUND, pcm)
+            return
+        self._engine_direct_pcm(Direction.OUTBOUND, pcm)
+
     def _on_capture_error(self, direction: Direction, exc: Exception) -> None:
         """Device read loop died (unplugged/reset): ask the UI to stop the channel cleanly.
 
         Runs on the capture thread, so the full teardown (engine, player, ducker,
         session status) is left to ``stop_channel`` on the owner's side.
         """
+        if direction == Direction.OUTBOUND:
+            self.silence_mic()
         label = "麦克风" if direction == Direction.OUTBOUND else "游戏声音"
         message = f"{label}音频设备已断开，通道已停止：{exc}"
         logger.warning(message)
@@ -779,63 +1040,54 @@ class TranslationPipeline(QObject):
 
     def _on_engine_channel_lost(self, direction: Direction, message: str) -> None:
         """Engine gave up on a direction; same clean UI-side stop as a lost device."""
+        if direction == Direction.OUTBOUND:
+            self.silence_mic()
         logger.warning(message)
         self.engine_status_changed.emit(direction.value, self.mode, "error")
         self.channel_lost.emit(direction.value, message)
+
+    def _cancel_subtitle(self, dp: DirectionState) -> None:
+        had_draft = bool(dp.last_source or dp.last_translated)
+        dp.clear_text()
+        dp.cancelled = True
+        if had_draft:
+            self.subtitle_cancelled.emit(dp.direction)
 
     def _on_engine_source(self, direction: Direction, text: str, is_final: bool) -> None:
         dp = self._directions.get(direction)
         if dp is None:
             return
         cleaned = (text or "").strip()
-        # Empty final clears sticky partial (e.g. MT failed after source partial).
         if not cleaned:
             if is_final:
-                dp.last_source = ""
-                dp.last_translated = ""
-                dp.last_text = ""
-                dp.utterance_started_at = 0.0
+                self._cancel_subtitle(dp)
             return
-        if dp.utterance_started_at <= 0:
-            dp.utterance_started_at = time.monotonic()
+        if dp.first_source_at is None:
+            dp.first_source_at = time.monotonic()
+        dp.cancelled = False
+        if dp.last_source and cleaned != dp.last_source:
+            dp.last_translated = ""
         dp.last_source = cleaned
-        # Economy may send source final per sentence; pass is_final through.
-        self._emit_engine_subtitle(direction, is_final=bool(is_final))
+        # A source final is not a translation final. Keep the pair together
+        # until the translation arrives, including for Volc SourceSubtitleEnd.
+        self._emit_engine_subtitle(direction, is_final=False)
 
     def _on_engine_translated(self, direction: Direction, text: str, is_final: bool) -> None:
         dp = self._directions.get(direction)
         if dp is None:
             return
         cleaned = (text or "").strip()
-        # Empty final clears sticky partial after MT failure.
         if not cleaned:
             if is_final:
-                dp.last_source = ""
-                dp.last_translated = ""
-                dp.last_text = ""
+                self._cancel_subtitle(dp)
             return
-        # 规范化：去标点/空格，用于回灌识别
-        normalized = "".join(ch for ch in cleaned if ch.isalnum())
-
-        # --- 文本去重：8 秒内连续相同译文只播放一次 ---
-        if is_final:
-            now = time.time()
-            if (
-                normalized
-                and normalized == self._last_played_text[direction]
-                and now - self._last_played_at[direction] < self._text_dedup_window_sec
-            ):
-                # Skip audio but still refresh subtitle overlay.
-                self._skip_next_audio_for.add(direction)
-                dp.last_translated = cleaned
-                self._emit_engine_subtitle(direction, is_final=is_final)
-                return
-            if normalized:
-                self._last_played_text[direction] = normalized
-                self._last_played_at[direction] = now
-            # 真正的"新句"：解除句级丢弃标记
-            self._skip_next_audio_for.discard(direction)
-
+        if dp.cancelled:
+            return
+        if is_final and dp.first_source_at is not None:
+            # Measure callbacks, not rendering, logging, synthesis or playback.
+            elapsed_ms = round((time.monotonic() - dp.first_source_at) * 1000)
+            dp.first_source_at = None
+            self.latency_reported.emit(max(0, elapsed_ms))
         dp.last_translated = cleaned
         self._emit_engine_subtitle(direction, is_final=is_final)
 
@@ -865,25 +1117,28 @@ class TranslationPipeline(QObject):
         self.subtitle_ready.emit(entry)
         if is_final:
             self._subtitle_logger.log(entry)
-            if dp.utterance_started_at > 0:
-                latency_ms = int((time.monotonic() - dp.utterance_started_at) * 1000)
-                self.latency_reported.emit(max(0, min(latency_ms, 9999)))
             dp.last_source = ""
             dp.last_translated = ""
-            dp.utterance_started_at = 0.0
 
-    def _on_engine_audio(self, direction: Direction, data: bytes) -> None:
+    def _on_engine_audio(
+        self, direction: Direction, data: bytes, trace: AudioTrace | None = None
+    ) -> None:
+        if trace is not None and (
+            trace.direction != direction or trace.session != self.write_metrics.session(direction)
+        ):
+            return
         if not data:
             return
-        if direction == Direction.OUTBOUND and not self._play_outbound_voice:
+        if direction == Direction.OUTBOUND and (
+            not self._play_outbound_voice
+            or (self._mic is not None and (self._mic.closed or self._mic.mode == "direct"))
+        ):
             return
         if direction == Direction.INBOUND and not self._play_inbound_voice:
             return
 
-        # 句级去重：当前正在丢弃该方向的所有音频段
-        if direction in self._skip_next_audio_for:
-            return  # 持续丢弃直到句边界取消
-
+        # Text equality cannot distinguish a new callout from a replay. Echo
+        # suppression belongs to capture; cancellation belongs to the engine.
         # 用播放端"真实时长"做静音窗口（数据字节数 + 0.5s 余量，至少 2s）
         # PCM16 单声道 16kHz → 每样本 2 字节
         audio_len_sec = len(data) / 2.0 / 16000.0
@@ -897,8 +1152,28 @@ class TranslationPipeline(QObject):
         if self._ducker is not None:
             with contextlib.suppress(Exception):
                 self._ducker.pulse()
+        with self._mic_output_lock:
+            if direction == Direction.OUTBOUND and self._mic is not None:
+                if self._mic.closed or self._mic.mode == "direct":
+                    return
+                if self._monitor is not None:
+                    self._monitor.play(data)
+            self._queue_translation(direction, data, trace)
+
+    def _queue_translation(
+        self, direction: Direction, data: bytes, trace: AudioTrace | None
+    ) -> None:
         if self._player is not None:
-            self._player.play(data)
+            game = direction == Direction.INBOUND
+            if trace is None:
+                self._player.play(data, game=game)
+            else:
+                backlog_ms = round(self._player.queued_seconds * 1000)
+                self._player.play(
+                    data,
+                    game=game,
+                    on_first_write=lambda: self.write_metrics.record(trace, backlog_ms),
+                )
         else:
             dir_label = "麦克风" if direction == Direction.OUTBOUND else "游戏"
             logger.warning(
@@ -945,6 +1220,10 @@ class TranslationPipeline(QObject):
         if player is not None and bool(getattr(player, "is_virtual_output", False)):
             mic_name = self._device_name(self._input_device, kind="input")
             echo_free = not is_virtual_device_name(mic_name)
+        if self._monitor is not None:
+            echo_free = False
+        elif self._mic and self._mic.mode == "direct":
+            echo_free = True
         if echo_free and not self._outbound_echo_free:
             logger.info("译文输出为虚拟线且麦克风为物理设备：麦克风通道不闭麦")
         self._outbound_echo_free = echo_free
@@ -972,7 +1251,9 @@ class TranslationPipeline(QObject):
             return
         if self._reference is None:
             self._reference = PlaybackReference(origin=time.monotonic())
-            player.on_reference = self._reference.push
+        reference_player = self._monitor or player
+        player.on_reference = None
+        reference_player.on_reference = self._reference.push
         if mic and self._aec is None:
             self._aec = EchoCanceller(self._reference)
             logger.info("麦克风通道已启用软件回声消除")
@@ -1086,11 +1367,11 @@ class TranslationPipeline(QObject):
                 notify_pending(direction)
 
         overflow = False
-        if result is not None and result.opened_now and result.preroll:
+        filters = direction == Direction.INBOUND or self._vad_outbound_filters
+        if filters and result is not None and result.opened_now and result.preroll:
             overflow = self._append_feedback_buffer(direction, result.preroll)
         # Same filtering as the live path: replaying VAD-rejected noise after TTS
         # would hand the engine audio it would never have received otherwise.
-        filters = direction == Direction.INBOUND or self._vad_outbound_filters
         if result is None or result.passed or not filters:
             overflow = self._append_feedback_buffer(direction, pcm) or overflow
         if overflow:
@@ -1164,6 +1445,8 @@ class TranslationPipeline(QObject):
         if self._player is not None:
             with contextlib.suppress(Exception):
                 self._player.clear_queue()
+                if self._monitor is not None:
+                    self._monitor.clear_queue()
         self._cancel_pending_tts()
         if self._ducker is not None:
             with contextlib.suppress(Exception):
@@ -1178,6 +1461,8 @@ class TranslationPipeline(QObject):
         if self._player is not None:
             with contextlib.suppress(Exception):
                 self._player.clear_queue()
+                if self._monitor is not None:
+                    self._monitor.clear_queue()
         self._cancel_pending_tts()
         if self._ducker is not None:
             with contextlib.suppress(Exception):
@@ -1197,6 +1482,8 @@ class TranslationPipeline(QObject):
             self._feedback_buffers[direction] = []
             self._feedback_buffer_bytes[direction] = 0
         if self._engine is None or direction not in self._engine.active_directions:
+            return
+        if direction == Direction.OUTBOUND and self._mic and self._mic.closed:
             return
         try:
             self._engine.send_pcm(direction, b"".join(chunks))
@@ -1224,6 +1511,8 @@ class TranslationPipeline(QObject):
             )
             if preroll:
                 pcm = preroll + pcm
+        if direction == Direction.OUTBOUND and self._mic and self._mic.closed:
+            return
         with contextlib.suppress(Exception):
             self._engine.send_pcm(direction, pcm)
 

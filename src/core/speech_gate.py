@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import numpy as np
@@ -92,30 +93,82 @@ class SpeechGate:
         self._silero_threshold = _SILERO_THRESHOLDS.get(sensitivity, _SILERO_THRESHOLDS["medium"])
         self._silero = silero_engine
         self._silero_warned = False
-        self._silero_buffer = bytearray()
+        self._analysis = bytearray()
+        self._silero_failed = False
         self._last_prob = 0.0
 
-        self._block_samples = int(sample_rate * 0.02)
-        self._block_ms = 20
-        self._open_blocks = max(1, int(self._open_ms / self._block_ms))
-        self._hangover_blocks = max(1, int(self._hangover_ms / self._block_ms))
         self._active_counter = 0
         self._hangover_counter = 0
         self._is_open = False
         self._last_rms = 0.0
-        self._pre_roll = AudioPreRoll(sample_rate=sample_rate, preroll_ms=preroll_ms)
+        self._preroll_bytes = max(0, preroll_ms) * sample_rate // 1000 * 2
+        # Confirmation audio belongs to the utterance even with pre-roll disabled.
+        capacity = max(self._preroll_bytes // 2, math.ceil(open_ms * sample_rate / 1000) + 512)
+        self._pre_roll = AudioPreRoll(capacity_samples=capacity)
+        self._set_block_size(max(1, sample_rate // 50))
         self._select_backend()
 
+    def _set_block_size(self, samples: int) -> None:
+        self._block_samples = samples
+        block_ms = samples * 1000 / self._sample_rate
+        # Keep microphone onset immediate for barge-in. Game effects need confirmation.
+        self._open_blocks = (
+            max(1, math.ceil(self._open_ms / block_ms)) if self._profile == "game" else 1
+        )
+        self._hangover_blocks = max(1, math.ceil(self._hangover_ms / block_ms))
+        self._active_counter = 0
+        self._hangover_counter = self._hangover_blocks if self._is_open else 0
+
     def process(self, pcm: bytes) -> GateResult:
-        """Process PCM16 mono bytes and return gate edge/pre-roll information."""
+        """Account for actual samples, not capture callbacks (which vary in size)."""
         if not pcm:
             return GateResult(False)
         self._maybe_promote_silero()
+        if self._backend == "silero":
+            self._update_rms_stat(pcm)
         was_open = self._is_open
-        passed = self._process_silero(pcm) if self._backend == "silero" else self._process_rms(pcm)
-        opened_now = self._is_open and not was_open
-        preroll = self._pre_roll.drain() if opened_now else b""
-        self._pre_roll.push(pcm)
+        passed = False
+        onset_bytes = 0
+        previous_bytes = len(self._analysis)
+        self._analysis.extend(pcm)
+        offset = 0
+        while len(self._analysis) - offset >= self._block_samples * 2:
+            size = self._block_samples * 2
+            raw = bytes(self._analysis[offset : offset + size])
+            if self._backend == "silero":
+                try:
+                    assert self._silero is not None
+                    samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                    self._last_prob = self._silero.prob(samples)
+                    triggered = self._last_prob >= self._silero_threshold
+                except Exception as exc:
+                    logger.warning(f"Silero VAD 推理失败，回退 RMS VAD: {exc}")
+                    self._silero_failed = True
+                    self._backend = "rms"
+                    self._last_prob = 0.0
+                    self._set_block_size(max(1, self._sample_rate // 50))
+                    continue  # Reprocess only the yet-unconsumed samples.
+            else:
+                self._last_rms = _pcm16_rms(raw)
+                triggered = self._last_rms >= self._threshold
+            offset += size
+            self._update_gate(triggered)
+            if self._is_open and not passed:
+                onset_bytes = max(0, previous_bytes + self._open_blocks * size - offset)
+                passed = True
+        if offset:
+            del self._analysis[:offset]
+        passed = passed or self._is_open
+        opened_now = passed and not was_open
+        preroll = b""
+        if opened_now:
+            history = self._pre_roll.drain()
+            keep = max(self._preroll_bytes, onset_bytes)
+            if keep:
+                preroll = history[-keep:]
+        elif not passed:
+            # Never replay already forwarded speech or hangover on the next rise.
+            self._pre_roll.push(pcm)
         return GateResult(passed=passed, opened_now=opened_now, preroll=preroll)
 
     def accept(self, pcm: bytes) -> bool:
@@ -123,7 +176,8 @@ class SpeechGate:
         return self.process(pcm).passed
 
     def take_preroll(self) -> bytes:
-        return self._pre_roll.drain()
+        history = self._pre_roll.drain()
+        return history[-self._preroll_bytes :] if self._preroll_bytes else b""
 
     def clear_preroll(self) -> None:
         self._pre_roll.clear()
@@ -145,60 +199,13 @@ class SpeechGate:
             self._silero_warned = True
 
     def _maybe_promote_silero(self) -> None:
-        if self._backend == "silero" or self._backend_requested == "rms":
+        if self._backend == "silero" or self._backend_requested == "rms" or self._silero_failed:
             return
         if self._silero is None or not self._silero.is_available():
             return
         self._backend = "silero"
-        self._block_samples = 512
-        self._block_ms = int(round(512 * 1000 / self._sample_rate))
-        self._open_blocks = max(1, int(self._open_ms / self._block_ms))
-        self._hangover_blocks = max(1, int(self._hangover_ms / self._block_ms))
-        self._silero_buffer.clear()
+        self._set_block_size(512)
         logger.info("Silero VAD 已就绪，切换到 ONNX 后端")
-
-    def _process_rms(self, pcm: bytes) -> bool:
-        block_bytes = self._block_samples * 2
-        if len(pcm) == block_bytes:
-            return self._accept_rms_block(pcm)
-        any_pass = False
-        for offset in range(0, len(pcm), block_bytes):
-            chunk = pcm[offset : offset + block_bytes]
-            if len(chunk) < block_bytes:
-                chunk = chunk + b"\x00" * (block_bytes - len(chunk))
-            if self._accept_rms_block(chunk):
-                any_pass = True
-        return any_pass
-
-    def _accept_rms_block(self, pcm: bytes) -> bool:
-        try:
-            normalized = _pcm16_rms(pcm)
-        except ValueError:
-            return True
-        self._last_rms = normalized
-        self._update_gate(normalized >= self._threshold)
-        return self._is_open
-
-    def _process_silero(self, pcm: bytes) -> bool:
-        self._update_rms_stat(pcm)
-        self._silero_buffer.extend(pcm)
-        block_bytes = 512 * 2
-        any_pass = self._is_open
-        while len(self._silero_buffer) >= block_bytes:
-            raw = bytes(self._silero_buffer[:block_bytes])
-            del self._silero_buffer[:block_bytes]
-            samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-            try:
-                assert self._silero is not None
-                self._last_prob = self._silero.prob(samples)
-                self._update_gate(self._last_prob >= self._silero_threshold)
-                any_pass = any_pass or self._is_open
-            except Exception as exc:
-                logger.warning(f"Silero VAD 推理失败，回退 RMS VAD: {exc}")
-                self._backend = "rms"
-                self._silero_buffer.clear()
-                return self._process_rms(pcm)
-        return any_pass or self._is_open
 
     def _update_rms_stat(self, pcm: bytes) -> None:
         try:
@@ -208,12 +215,13 @@ class SpeechGate:
 
     def _update_gate(self, triggered: bool) -> None:
         if triggered:
-            self._active_counter = self._open_blocks
-            self._hangover_counter = self._hangover_blocks
-            self._is_open = True
-        elif self._active_counter > 0:
-            self._active_counter -= 1
-        elif self._hangover_counter > 0:
+            self._active_counter += 1
+            if self._is_open or self._active_counter >= self._open_blocks:
+                self._is_open = True
+                self._hangover_counter = self._hangover_blocks
+            return
+        self._active_counter = 0
+        if self._hangover_counter:
             self._hangover_counter -= 1
         else:
             self._is_open = False

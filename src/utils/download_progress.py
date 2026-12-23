@@ -226,6 +226,11 @@ def snapshot() -> list[DownloadTask]:
     return sorted(tasks, key=lambda t: (t.state != "running", t.started_at))
 
 
+def dismiss(key: str) -> None:
+    with _lock:
+        _entries.pop(key, None)
+
+
 def clear() -> None:
     with _lock:
         _entries.clear()

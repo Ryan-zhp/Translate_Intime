@@ -56,6 +56,8 @@ class VolcTranslationEngine:
         try:
             rotate_m = int(getattr(self._config, "volc_session_rotate_minutes", 12) or 0)
             cb = self._callbacks
+            metrics = cb.write_metrics
+            session = metrics.session(direction) if metrics else 0
 
             def _defer_rotate(d: Direction = direction) -> bool:
                 return bool(cb.should_defer_rotate(d))
@@ -70,15 +72,20 @@ class VolcTranslationEngine:
                 cb.on_usage(src_name, payload)
 
             def _on_source(text: str, final: bool, d: Direction = direction) -> None:
-                cb.on_source_text(d, text, final)
+                if metrics is None or metrics.session(d) == session:
+                    cb.on_source_text(d, text, final)
 
             def _on_translated(text: str, final: bool, d: Direction = direction) -> None:
-                cb.on_translated_text(d, text, final)
+                if metrics is None or metrics.session(d) == session:
+                    cb.on_translated_text(d, text, final)
 
             def _on_audio(data: bytes, d: Direction = direction) -> None:
-                cb.on_audio(d, data)
+                if metrics is None or metrics.session(d) == session:
+                    cb.on_audio(d, data)
 
             def _on_lost(message: str, d: Direction = direction) -> None:
+                if metrics is not None and metrics.session(d) != session:
+                    return
                 if cb.on_channel_lost is not None:
                     cb.on_channel_lost(d, message)
                 else:

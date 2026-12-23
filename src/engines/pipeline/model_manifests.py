@@ -1,16 +1,47 @@
-"""Pinned file lists of every downloadable Hugging Face-hosted model.
+"""Pinned Hugging Face repositories and sherpa-onnx release assets.
 
-Sizes and SHA-256 digests come from the pinned Hugging Face revision; the ModelScope
-repositories listed alongside were checked to serve byte-identical copies.
+Repository files are pinned to revisions and digests. The X-ASR archive digest is
+from the sherpa-onnx release; member digests are from the verified archive.
 """
 
 from __future__ import annotations
 
-from src.utils.model_fetch import ModelFile, RepoManifest
+from src.utils.model_fetch import ModelFile, ReleaseManifest, RepoManifest
 
 _F = ModelFile
 
 WHISPER: dict[str, RepoManifest] = {
+    "large-v3-turbo": RepoManifest(
+        "dropbox-dash/faster-whisper-large-v3-turbo",
+        "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf",
+        (
+            _F(
+                "config.json",
+                2263,
+                "b0253ea6c0d3bea6b1e19e91a02acfd3b53f4467362efcb5a3e6b16c9b3a9b7e",
+            ),
+            _F(
+                "model.bin",
+                1617884929,
+                "e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da",
+            ),
+            _F(
+                "preprocessor_config.json",
+                340,
+                "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711",
+            ),
+            _F(
+                "tokenizer.json",
+                2710337,
+                "297b13372ac43916285644fb9687add3cc62ee2a1adb60da3dc25cc94c1871fd",
+            ),
+            _F(
+                "vocabulary.json",
+                1068114,
+                "c69260f2ab26d659b7c398f9a2b2b48ed0df16c3b47d7326782fd9cba71690c1",
+            ),
+        ),
+    ),
     "medium": RepoManifest(
         "Systran/faster-whisper-medium",
         "08e178d48790749d25932bbc082711ddcfdfbc4f",
@@ -140,6 +171,30 @@ QWEN_ASR: dict[str, RepoManifest] = {
 }
 
 HYMT: dict[str, RepoManifest] = {
+    "tencent/Hy-MT3-7B-GGUF": RepoManifest(
+        "tencent/Hy-MT3-7B-GGUF",
+        "4447cb3fa166b0a9b7219fe942a7fa979ac46423",
+        (
+            _F(
+                "Hy-MT3-7B-Q4_K_M.gguf",
+                5145531232,
+                "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
+            ),
+        ),
+        ("Tencent-Hunyuan/Hy-MT3-7B-GGUF",),
+    ),
+    "tencent/Hy-MT3-1.8B-GGUF": RepoManifest(
+        "tencent/Hy-MT3-1.8B-GGUF",
+        "02969629feae5b30a9c084179517a5de188f8862",
+        (
+            _F(
+                "Hy-MT3-1.8B-Q4_K_M.gguf",
+                1348432160,
+                "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
+            ),
+        ),
+        ("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF",),
+    ),
     "tencent/Hy-MT2-1.8B-GGUF": RepoManifest(
         "tencent/Hy-MT2-1.8B-GGUF",
         "a0c709d9fac510f2c807aa3af52872340dc37a4a",
@@ -320,3 +375,32 @@ SHERPA_ASR: dict[str, RepoManifest] = {
         ),
     ),
 }
+
+# The upstream streaming model is published as a single release tarball.
+XASR_RELEASE = ReleaseManifest(
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+    _F(
+        "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05.tar.bz2",
+        133898007,
+        "8a6fca056e1a342546edd78be4d50274e2c01898e7b8ae8fc336f6410319c399",
+    ),
+    (
+        _F(
+            "decoder.onnx",
+            11309084,
+            "a1cbc9eac2d5e3fb6617a218c67ad6daaa7f4e0fd225f08b2c22ab0413c8c257",
+        ),
+        _F("bpe.model", 119265, "f87a38025a5fdd1e4e9591f6a44bb81295097ce0b80df6f4ab9f44e52c64ca5f"),
+        _F(
+            "encoder.int8.onnx",
+            155278641,
+            "68633dced8b8891be5b9309496cd939bbeba9188f1c1774957196f11a491aa25",
+        ),
+        _F("tokens.txt", 58806, "b818a60878b9aae978cbb8ad594acbd403d76d1af2e31ef4197c84e2dbdba27c"),
+        _F(
+            "joiner.int8.onnx",
+            2581422,
+            "aedb7fa697b2ab43f20499826fff7c997eea7d67db77be97769aeeeb726e63b3",
+        ),
+    ),
+)

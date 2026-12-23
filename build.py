@@ -212,6 +212,9 @@ def build_command(*, debug: bool, clean: bool) -> list[str]:
     if _is_windows() and icon.is_file():
         command.extend(["--icon", str(icon)])
     if _is_windows():
+        helper = ROOT / "build" / "SoundFerryCapture.exe"
+        if helper.is_file():
+            command.extend(["--add-binary", f"{helper}{os.pathsep}."])
         for dll in msvc_runtime_dlls():
             command.extend(["--add-binary", f"{dll}{os.pathsep}."])
 

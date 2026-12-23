@@ -52,11 +52,11 @@ jobs:
 
       - name: Ruff
         run: |
-          uv run ruff check src tests build.py
-          uv run ruff format --check src tests build.py
+          uv run ruff check src tests build.py scripts/check_game_quality.py
+          uv run ruff format --check src tests build.py scripts/check_game_quality.py
 
       - name: Mypy
-        run: uv run mypy src
+        run: uv run mypy src scripts/check_game_quality.py
 
       - name: Tests
         run: uv run pytest -q
@@ -67,6 +67,13 @@ jobs:
         run: |
           Invoke-WebRequest -Uri https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx `
             -OutFile resource/vad/silero_vad.onnx -MaximumRetryCount 3 -RetryIntervalSec 5
+
+      - name: Build process capture helper
+        if: runner.os == 'Windows'
+        run: |
+          cmake -S native -B build/native -A x64
+          cmake --build build/native --config Release
+          if (!(Test-Path build/SoundFerryCapture.exe)) { throw 'Capture helper missing' }
 
       - name: Build Windows executable
         if: runner.os == 'Windows'

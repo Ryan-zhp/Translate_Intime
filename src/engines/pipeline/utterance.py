@@ -7,6 +7,8 @@ import time
 
 import numpy as np
 
+from src.core.latency import CaptionTrace
+
 
 class UtteranceBuffer:
     """Buffer PCM16 @16 kHz mono and flush on silence gap or max length.
@@ -29,6 +31,7 @@ class UtteranceBuffer:
         soft_split_ms: int = 6000,
         soft_split_quiet_ms: int = 280,
         tail_rms_threshold: float = 0.003,
+        allow_short_gap: bool = False,
     ) -> None:
         self._sample_rate = max(1, int(sample_rate))
         self._end_silence_ms = max(0, int(end_silence_ms))
@@ -38,9 +41,12 @@ class UtteranceBuffer:
         quiet_ms = max(50, int(soft_split_quiet_ms))
         self._quiet_samples = max(64, int(quiet_ms * self._sample_rate / 1000.0))
         self._tail_rms_threshold = float(tail_rms_threshold)
+        self._allow_short_gap = allow_short_gap
+        self._trace: CaptionTrace | None = None
         self._buf = bytearray()
         self._lock = threading.RLock()
         self.last_push_at: float = 0.0
+        self._last_pcm_at: float | None = None
         # The last flushed utterance hit ``max_ms`` while speech was still going.
         self.cut_mid_speech = False
 
@@ -54,6 +60,10 @@ class UtteranceBuffer:
         """Copy of the speech captured so far, without consuming it."""
         with self._lock:
             return bytes(self._buf)
+
+    def preview(self) -> tuple[bytes, CaptionTrace | None]:
+        with self._lock:
+            return bytes(self._buf), self._trace
 
     def _duration_ms(self) -> float:
         samples = len(self._buf) // 2
@@ -76,12 +86,32 @@ class UtteranceBuffer:
         with self._lock:
             self._buf.extend(pcm)
             self.last_push_at = time.monotonic()
+            self._last_pcm_at = self.last_push_at
+            if self._trace is None:
+                self._trace = CaptionTrace(self.last_push_at)
 
     def mark_capture_active(self) -> None:
         """Keep a buffered utterance alive while PCM is temporarily held upstream."""
         with self._lock:
             if self._buf:
                 self.last_push_at = time.monotonic()
+
+    def take_segment(
+        self, *, force: bool = False
+    ) -> tuple[bytes, float | None, bool, CaptionTrace | None] | None:
+        # Snapshot both timing edges atomically with the actual segment.
+        with self._lock:
+            last_pcm, trace = self._last_pcm_at, self._trace
+            chunk = self.flush() if force else self.poll()
+            return (chunk, last_pcm, self.cut_mid_speech, trace) if chunk else None
+
+    def finish_timed(self) -> tuple[bytes, float | None] | None:
+        segment = self.take_segment(force=True)
+        return segment[:2] if segment else None
+
+    def poll_timed(self) -> tuple[bytes, float | None, bool] | None:
+        segment = self.take_segment()
+        return segment[:3] if segment else None
 
     def poll(self) -> bytes | None:
         with self._lock:
@@ -97,7 +127,9 @@ class UtteranceBuffer:
                 return None
             gap_ms = (time.monotonic() - self.last_push_at) * 1000.0
             # Push-gap silence (VAD has stopped delivering data).
-            if gap_ms >= self._end_silence_ms and duration >= self._min_ms:
+            if gap_ms >= self._end_silence_ms and (
+                duration >= self._min_ms or self._allow_short_gap
+            ):
                 return self.flush()
             # Continuous audio path (e.g. game soundtrack with background music).
             # Require a longer quiet window (soft_split_quiet_ms) so we do not
@@ -117,6 +149,8 @@ class UtteranceBuffer:
             out = bytes(self._buf)
             self._buf.clear()
             self.last_push_at = 0.0
+            self._last_pcm_at = None
+            self._trace = None
             self.cut_mid_speech = False
             return out
 
@@ -124,3 +158,5 @@ class UtteranceBuffer:
         with self._lock:
             self._buf.clear()
             self.last_push_at = 0.0
+            self._last_pcm_at = None
+            self._trace = None

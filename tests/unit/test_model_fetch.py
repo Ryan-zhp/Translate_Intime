@@ -173,3 +173,42 @@ def test_model_dir_setting_overrides_default(tmp_path, monkeypatch) -> None:
         assert resource_paths.model_resource_root() == resource_paths.default_model_resource_root()
     finally:
         resource_paths.set_model_dir(None)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_release_only_publishes_verified_manifest_files(tmp_path, monkeypatch, corrupt):
+    import io
+    import tarfile
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:bz2") as tar:
+        for name, data in [
+            ("model/encoder", b"new"),
+            ("model/tokens", b"bad" if corrupt else b"yes"),
+            ("model/test_onnx.py", b"unused"),
+            ("../outside", b"no"),
+        ]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    manifest = model_fetch.ReleaseManifest(
+        "https://github.com/example/model.tar.bz2",
+        _file("model.tar.bz2", payload.getvalue()),
+        (_file("encoder", b"new"), _file("tokens", b"yes")),
+    )
+    dest = tmp_path / "asr"
+    dest.mkdir()
+    (dest / "encoder").write_bytes(b"old")
+
+    def fetch(_url, path, **kwargs):
+        path.write_bytes(payload.getvalue())
+
+    monkeypatch.setattr(model_fetch, "fetch_resumable", fetch)
+    if corrupt:
+        with pytest.raises(DownloadError, match="校验失败"):
+            manifest.fetch(dest, label="ASR", key="asr:test")
+        assert (dest / "encoder").read_bytes() == b"old"
+    else:
+        manifest.fetch(dest, label="ASR", key="asr:test")
+        assert manifest.ready(dest) and not (dest / "release.tar.bz2").exists()
+    assert not (dest / "test_onnx.py").exists() and not (tmp_path / "outside").exists()

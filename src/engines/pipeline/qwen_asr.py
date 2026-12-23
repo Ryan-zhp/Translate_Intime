@@ -15,6 +15,7 @@ from typing import Any
 
 import numpy as np
 
+from src.engines.pipeline.cpu_budget import limit_torch_cpu
 from src.engines.pipeline.model_catalog import asr_option_by_id
 from src.engines.pipeline.model_manifests import QWEN_ASR
 from src.utils.logger import logger
@@ -94,6 +95,16 @@ class QwenLocalAsr:
         self._last_err_at = 0.0
 
     @property
+    def reusable_preview(self) -> bool:
+        # Only a fixed, non-sampling generation policy can supply a final decode.
+        config = getattr(self._model, "generation_config", None)
+        return getattr(config, "do_sample", None) is False
+
+    @property
+    def predecode_on_pause(self) -> bool:
+        return self._device == "cpu" and self.reusable_preview
+
+    @property
     def configured(self) -> bool:
         return self._ready
 
@@ -150,15 +161,20 @@ class QwenLocalAsr:
         if not self._ensure_files():
             return False
         self._device = resolve_torch_device(self._device_preference)
+        if self._device == "cpu":
+            limit_torch_cpu(torch)
         self._dtype = torch.bfloat16 if self._device.startswith("cuda") else torch.float32
         processor_cls: Any = transformers.AutoProcessor
         processor = processor_cls.from_pretrained(str(self._cache_dir), local_files_only=True)
+        # A CPU load already defaults to host memory. Passing even device_map="cpu"
+        # makes Transformers require the optional Accelerate package.
+        placement = {} if self._device == "cpu" else {"device_map": self._device}
         model, info = model_cls.from_pretrained(
             str(self._cache_dir),
             local_files_only=True,
             dtype=self._dtype,
-            device_map=self._device,
             output_loading_info=True,
+            **placement,
         )
         missing = list(info.get("missing_keys", ()))
         if missing:

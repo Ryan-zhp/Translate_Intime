@@ -37,7 +37,8 @@ def test_nllb_tokenizer_keeps_sentencepiece_pretokenizer(tmp_path, monkeypatch) 
     import transformers
 
     seen: list[dict] = []
-    monkeypatch.setattr(ctranslate2, "Translator", lambda *_a, **_k: object())
+    loader = MagicMock()
+    monkeypatch.setattr(ctranslate2, "Translator", loader)
     monkeypatch.setattr(
         transformers.AutoTokenizer,
         "from_pretrained",
@@ -47,6 +48,9 @@ def test_nllb_tokenizer_keeps_sentencepiece_pretokenizer(tmp_path, monkeypatch) 
     NllbCt2Mt(cache_dir=tmp_path)._open_translator_and_tokenizer("cpu", "int8")
 
     assert seen and "fix_mistral_regex" not in seen[0]
+    assert 1 <= loader.call_args.kwargs["intra_threads"] <= 3
+    NllbCt2Mt(cache_dir=tmp_path)._open_translator_and_tokenizer("cuda", "float16")
+    assert "intra_threads" not in loader.call_args.kwargs
 
 
 def test_cjk_output_uses_fullwidth_punctuation() -> None:
@@ -93,11 +97,14 @@ def test_nllb_translate_none_while_not_ready(tmp_path) -> None:
         cache_dir=tmp_path / "nllb",
         auto_download=False,
     )
-    mt.start()
-    # Do not wait for background thread — translate must be safe and return None.
-    assert mt.translate("hello", source_lang="en", target_lang="zh") is None
-    assert mt.translate("bonjour", source_lang="fr", target_lang="zh") is None
-    mt.stop()
+    # Hold the loader before it starts: no race with a real model load or teardown.
+    with patch("src.engines.pipeline.nllb_mt.threading.Thread") as loader:
+        mt.start()
+        loader.return_value.start.assert_called_once_with()
+        assert mt.warming_up
+        assert mt.translate("hello", source_lang="en", target_lang="zh") is None
+        assert mt.translate("bonjour", source_lang="fr", target_lang="zh") is None
+        mt.stop()
 
 
 def test_nllb_download_failure_tries_user_endpoint_first(tmp_path, monkeypatch) -> None:
@@ -285,3 +292,50 @@ def test_auto_tts_prefers_kokoro() -> None:
     auto.start()
     assert auto.synthesize("hi", language="en") == b"\x01\x00"
     edge.synthesize.assert_not_called()
+
+
+def test_local_mt_never_uses_online_service_even_on_failure() -> None:
+    nllb, argos, online = MagicMock(), MagicMock(), MagicMock()
+    nllb.warming_up = False
+    nllb.translate.return_value = None
+    argos.translate.side_effect = ["本地结果", None]
+    mt = AutoMt(prefer="nllb", nllb=nllb, argos=argos, mymemory=online)
+    mt.start()
+    assert mt.translate("one", source_lang="en", target_lang="zh") == "本地结果"
+    assert mt.translate("two", source_lang="en", target_lang="zh") is None
+    mt.stop()
+    assert not online.mock_calls
+
+
+def test_auto_mt_permits_online_fallback() -> None:
+    nllb, argos, online = MagicMock(), MagicMock(), MagicMock()
+    nllb.warming_up = False
+    nllb.translate.return_value = argos.translate.return_value = None
+    online.translate.return_value = "在线结果"
+    mt = AutoMt(prefer="auto", nllb=nllb, argos=argos, mymemory=online)
+    mt.start()
+    assert mt.translate("hi", source_lang="en", target_lang="zh") == "在线结果"
+    mt.stop()
+    online.translate.assert_called_once_with("hi", source_lang="en", target_lang="zh")
+
+
+def test_factory_does_not_construct_online_fallback_for_local_or_llm_mt() -> None:
+    from src.engines.pipeline.engine import build_economy_mt
+
+    with patch("src.engines.pipeline.mt.MyMemoryMt") as online:
+        for backend in ("nllb", "hymt", "llm", "argos"):
+            build_economy_mt(AppConfigModel(economy_mt_backend=backend))
+        online.assert_not_called()
+
+
+def test_local_mt_fails_closed_when_primary_raises() -> None:
+    import pytest
+
+    nllb, online = MagicMock(), MagicMock()
+    nllb.translate.side_effect = RuntimeError("model failure")
+    mt = AutoMt(prefer="nllb", nllb=nllb, argos=MagicMock(), mymemory=online)
+    mt.start()
+    with pytest.raises(RuntimeError, match="model failure"):
+        mt.translate("private", source_lang="en", target_lang="zh")
+    mt.stop()
+    assert not online.mock_calls

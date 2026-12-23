@@ -5,7 +5,7 @@ import threading
 import time
 from collections.abc import Callable
 from queue import Empty, Queue
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -51,20 +51,29 @@ def is_virtual_device_name(name: str) -> bool:
     return bool(lowered) and any(m in lowered for m in _VIRTUAL_DEVICE_MARKERS)
 
 
+class _Generation(NamedTuple):
+    number: int
+    game: bool
+
+
 class AudioPlayer:
     """Plays PCM16 audio bytes to a selected output device."""
 
     def __init__(self, device_id: int | str | None = None) -> None:
         self.device_id = device_id
-        self._queue: Queue[tuple[int, bytes]] = Queue()
+        self._queue: Queue[tuple[_Generation, bytes, Callable[[], None] | None]] = Queue()
+        self.on_error: Callable[[Exception], None] | None = None
+        self.live_input = False
+        self._pinned = False
         self._queued_bytes = 0
         self._generation = 0
+        self._game_generation = 0
         self._running = False
         self._thread: threading.Thread | None = None
         self._stream: Any | None = None
         self._stream_key: tuple[object, int, int] | None = None
         self._stream_lock = threading.Lock()
-        self._state_lock = threading.Lock()
+        self._state_lock = threading.Condition()
         self._active_segment = False
         self._device_sr = _TTS_SR
         self._device_ch = 2
@@ -159,6 +168,20 @@ class AudioPlayer:
                     )
             return devices
 
+    def pin_output(self) -> None:
+        """Open the selected endpoint now. Never reopen a lost live route by index."""
+        with self._stream_lock:
+            if isinstance(self.device_id, str):
+                from src.audio.pinned_output import PinnedOutput
+
+                self._device_ch = 1
+                self._stream = PinnedOutput(self.device_id)
+            elif self.device_id is not None:
+                self._ensure_stream_locked()
+            else:
+                raise OSError("请明确选择音频输出设备。")
+            self._pinned = True
+
     def start(self) -> None:
         """Start the playback thread."""
         if self._running:
@@ -186,16 +209,26 @@ class AudioPlayer:
 
     def clear_queue(self) -> None:
         """Drop pending playback and stop the current segment within one write chunk."""
+        self.discard_pending()
+        if not self._pinned:
+            self._close_stream()
+
+    def discard_pending(self, *, preserve_game: bool = False) -> None:
+        """Invalidate writes without touching the audio driver on the caller thread."""
         with self._state_lock:
             self._generation += 1
-            while True:
-                try:
-                    _, data = self._queue.get_nowait()
-                except Empty:
-                    break
-                secure_clear(bytearray(data))
-            self._queued_bytes = 0
-        self._close_stream()
+            if not preserve_game:
+                self._game_generation += 1
+            # The consumer also pops under this condition, so retained game audio
+            # stays in order even if a microphone mute races the playback thread.
+            for _ in range(self._queue.qsize()):
+                item = self._queue.get_nowait()
+                if preserve_game and item[0].game:
+                    self._queue.put_nowait(item)
+                else:
+                    self._queued_bytes -= len(item[1])
+                    secure_clear(bytearray(item[1]))
+            self._state_lock.notify_all()
 
     @property
     def is_playing(self) -> bool:
@@ -224,27 +257,36 @@ class AudioPlayer:
     def is_virtual_output(self) -> bool:
         return is_virtual_device_name(self._device_name)
 
-    def play(self, pcm16_bytes: bytes) -> None:
+    def play(
+        self,
+        pcm16_bytes: bytes,
+        *,
+        game: bool = False,
+        on_first_write: Callable[[], None] | None = None,
+    ) -> None:
         """Enqueue PCM16 mono audio; only drops the oldest audio past the duration cap."""
         if not pcm16_bytes or not self._running:
             return
-        cap_bytes = int(_MAX_QUEUED_SECONDS * _TTS_BYTES_PER_SEC)
+        cap_bytes = int((0.16 if self.live_input else _MAX_QUEUED_SECONDS) * _TTS_BYTES_PER_SEC)
         dropped = 0
         with self._state_lock:
-            generation = self._generation
+            if not self._running:
+                return
+            generation = _Generation(self._game_generation if game else self._generation, game)
             while self._queued_bytes + len(pcm16_bytes) > cap_bytes:
                 try:
-                    _, stale = self._queue.get_nowait()
+                    _, stale, _ = self._queue.get_nowait()
                 except Empty:
                     break
                 self._queued_bytes -= len(stale)
                 dropped += 1
                 secure_clear(bytearray(stale))
             self._queued_bytes += len(pcm16_bytes)
-            self._queue.put_nowait((generation, pcm16_bytes))
+            self._queue.put_nowait((generation, pcm16_bytes, on_first_write))
+            self._state_lock.notify()
         if dropped:
             logger.warning(
-                f"TTS playback backlog over {_MAX_QUEUED_SECONDS:.0f}s; dropped {dropped} segment(s)"
+                f"Playback backlog over {cap_bytes / _TTS_BYTES_PER_SEC:g}s; dropped {dropped} segment(s)"
             )
 
     def _playback_loop(self) -> None:
@@ -252,28 +294,47 @@ class AudioPlayer:
             # With echo cancellation listening, keep the device fed between segments:
             # a drained buffer changes the output latency, and every new segment would
             # make the canceller re-align (muting the capture) before it can cancel.
-            keep_alive = self.on_reference is not None and self._stream is not None
+            keep_alive = (
+                self.on_reference is not None or self._pinned
+            ) and self._stream is not None
             try:
-                if keep_alive:
-                    generation, data = self._queue.get_nowait()
-                else:
-                    generation, data = self._queue.get(timeout=0.1)
+                with self._state_lock:
+                    if (
+                        self._queue.empty()
+                        and self._running
+                        and (self.live_input or not keep_alive)
+                    ):
+                        self._state_lock.wait(timeout=0.09 if self.live_input else 0.1)
+                    if not self._running:
+                        return
+                    generation, data, on_first_write = self._queue.get_nowait()
+                    self._queued_bytes -= len(data)
+                    if not self._is_current(generation):
+                        secure_clear(bytearray(data))
+                        continue
+                    self._active_segment = True
             except Empty:
+                if self._pinned and self._running:
+                    try:
+                        if self._stream is None or not self._stream.active:
+                            raise OSError("独立音频输出已断开。")
+                    except Exception as exc:
+                        self._running = False
+                        if self.on_error is not None:
+                            self.on_error(exc)
+                        return
                 if keep_alive:
                     self._write_silence()
                 continue
-            with self._state_lock:
-                self._queued_bytes = max(0, self._queued_bytes - len(data))
-                if generation != self._generation:
-                    secure_clear(bytearray(data))
-                    continue
-                self._active_segment = True
             t0 = time.time()
             completed = False
             try:
-                completed = self._play_immediate(data, generation)
+                completed = self._play_immediate(data, generation, on_first_write)
             except Exception as exc:
                 logger.error(f"Audio playback error: {exc}")
+                if self.on_error is not None:
+                    self._running = False
+                    self.on_error(exc)
             finally:
                 with self._state_lock:
                     self._active_segment = False
@@ -284,9 +345,11 @@ class AudioPlayer:
                         self.on_segment_finished(time.time() - t0)
                 secure_clear(bytearray(data))
 
-    def _is_current(self, generation: int) -> bool:
+    def _is_current(self, generation: _Generation) -> bool:
         with self._state_lock:
-            return generation == self._generation
+            return generation.number == (
+                self._game_generation if generation.game else self._generation
+            )
 
     def set_device(self, device_id: int | str | None) -> None:
         """Change the output device."""
@@ -303,7 +366,12 @@ class AudioPlayer:
         """
         return is_virtual_device_name(self._device_name)
 
-    def _play_immediate(self, pcm16_bytes: bytes, generation: int | None = None) -> bool:
+    def _play_immediate(
+        self,
+        pcm16_bytes: bytes,
+        generation: _Generation | None = None,
+        on_first_write: Callable[[], None] | None = None,
+    ) -> bool:
         """Write one segment in small chunks; return False if interrupted."""
         # int16 → float32
         samples = bytes_to_pcm16_array(pcm16_bytes).astype(np.float32) / 32768.0
@@ -311,7 +379,7 @@ class AudioPlayer:
         # 仅对虚拟声卡 (VB-Cable / Voicemeeter) 应用 enhance_clarity:
         # 这类设备的对端 (会议软件) 会做降噪/AGC, 需要最大化电平 + 高频补偿.
         # 直接输出到物理音响/耳机时跳过, 保留 Kokoro TTS 的自然音质.
-        if self._is_virtual_device():
+        if not self.live_input and self._is_virtual_device():
             samples = enhance_clarity(samples, _TTS_SR)
         reference = samples
 
@@ -333,8 +401,19 @@ class AudioPlayer:
             end = min(start + chunk, len(frames))
             with self._stream_lock:
                 stream = self._ensure_stream_locked()
+                if not self._running or (
+                    generation is not None and not self._is_current(generation)
+                ):
+                    return False
                 underflowed = bool(stream.write(frames[start:end]))
                 latency = _stream_latency(stream)
+            if (
+                start == 0
+                and on_first_write is not None
+                and (generation is None or self._is_current(generation))
+            ):
+                with contextlib.suppress(Exception):
+                    on_first_write()
             on_reference = self.on_reference
             if on_reference is not None:
                 r0 = start * _TTS_SR // self._device_sr
@@ -360,6 +439,9 @@ class AudioPlayer:
                 latency = _stream_latency(stream)
             except Exception as exc:
                 logger.debug(f"Idle playback write failed: {exc}")
+                if self.on_error is not None:
+                    self._running = False
+                    self.on_error(exc)
                 self._close_stream_locked()
                 return
         on_reference = self.on_reference
@@ -373,6 +455,10 @@ class AudioPlayer:
         return None if isinstance(device, str) else device
 
     def _ensure_stream_locked(self) -> Any:
+        if self._pinned:
+            if self._stream is None or not self._stream.active:
+                raise OSError("独立音频输出已断开。")
+            return self._stream
         sd = _sounddevice()
         device = self._resolve_device()
         key = (device, self._device_sr, self._device_ch)
@@ -405,6 +491,9 @@ class AudioPlayer:
         self._stream_key = None
         if stream is not None:
             with contextlib.suppress(Exception):
-                stream.stop()
+                if self._pinned and hasattr(stream, "abort"):
+                    stream.abort()
+                else:
+                    stream.stop()
             with contextlib.suppress(Exception):
                 stream.close()

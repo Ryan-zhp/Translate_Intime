@@ -1,0 +1,916 @@
+{
+  "date": "2026-12-23",
+  "scope": "Heavy local inference profiling and exact-input pause predecode experiment",
+  "acceptance": {
+    "passed": false,
+    "reason": "Short runs improved inconsistently; continuous replay did not preserve the English final-callback count, so no performance acceptance."
+  },
+  "hardware": {
+    "cpu": "Intel Core i7-8700",
+    "physical_cores": 6,
+    "logical_cpus": 12,
+    "python": "3.12.13",
+    "affinity": "benchmark taskset 0-5",
+    "background_load": "bounded synthetic 50% duty-cycle process pinned to CPU 5, nice 10, 380 s maximum; not game capture"
+  },
+  "input": {
+    "source": "fixed paired 10-window synthetic English/Chinese corpus; content omitted",
+    "english_pcm_sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+    "chinese_pcm_sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74"
+  },
+  "configuration": {
+    "game_asr": "Qwen3-ASR 0.6B CPU",
+    "mic_asr": "SenseVoice CPU",
+    "mt": "NLLB distilled 600M CT2 INT8",
+    "network": "disabled",
+    "tail_ms": 3000,
+    "eligible_runtime_threads": 4
+  },
+  "runs": {
+    "before": {
+      "wall_s": 45.65,
+      "cpu_s": 114.27,
+      "max_sampled_rss_mib": 4858.9,
+      "late_frames": 0,
+      "cycles": 1,
+      "inference": {
+        "en": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 11237.82
+            },
+            "repeat_preview_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "final_asr": {
+              "calls": 10,
+              "total_ms": 14464.85
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 3.77
+            },
+            "preview_mt_wait": {
+              "calls": 9,
+              "total_ms": 0.01
+            },
+            "preview_mt": {
+              "calls": 9,
+              "total_ms": 2656.96
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 3757.07
+            }
+          }
+        },
+        "zh": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 1295.66
+            },
+            "repeat_preview_asr": {
+              "calls": 2,
+              "total_ms": 505.95
+            },
+            "final_asr": {
+              "calls": 10,
+              "total_ms": 1824.58
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 123.04
+            },
+            "preview_mt_wait": {
+              "calls": 11,
+              "total_ms": 461.68
+            },
+            "preview_mt": {
+              "calls": 11,
+              "total_ms": 4326.65
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 3184.39
+            }
+          }
+        }
+      },
+      "channels": {
+        "en": {
+          "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+          "sent_ms": 23820,
+          "final_callbacks": 7,
+          "first_source_ms_p50": 1884,
+          "first_translation_ms_p50": 2123,
+          "last_final_ms_p50": 4336,
+          "after_wav_ms_p50": 2788,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 3,
+          "checks_passed": 5
+        },
+        "zh": {
+          "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+          "sent_ms": 21540,
+          "final_callbacks": 10,
+          "first_source_ms_p50": 857,
+          "first_translation_ms_p50": 1296,
+          "last_final_ms_p50": 2867,
+          "after_wav_ms_p50": 1594,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      },
+      "checkpoints": []
+    },
+    "after": {
+      "wall_s": 45.65,
+      "cpu_s": 98.26,
+      "max_sampled_rss_mib": 4904.7,
+      "late_frames": 0,
+      "cycles": 1,
+      "inference": {
+        "en": {
+          "reused_previews": 6,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 9427.96
+            },
+            "repeat_preview_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "pause_asr": {
+              "calls": 6,
+              "total_ms": 7281.24
+            },
+            "final_asr": {
+              "calls": 4,
+              "total_ms": 4668.04
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 6315.41
+            },
+            "preview_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.0
+            },
+            "preview_mt": {
+              "calls": 10,
+              "total_ms": 2584.57
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 3407.12
+            }
+          }
+        },
+        "zh": {
+          "reused_previews": 1,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 1098.19
+            },
+            "repeat_preview_asr": {
+              "calls": 4,
+              "total_ms": 715.84
+            },
+            "pause_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "final_asr": {
+              "calls": 9,
+              "total_ms": 1533.05
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "preview_mt_wait": {
+              "calls": 14,
+              "total_ms": 0.01
+            },
+            "preview_mt": {
+              "calls": 14,
+              "total_ms": 4142.74
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 577.48
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 1884.0
+            }
+          }
+        }
+      },
+      "channels": {
+        "en": {
+          "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+          "sent_ms": 23820,
+          "final_callbacks": 10,
+          "first_source_ms_p50": 1695,
+          "first_translation_ms_p50": 1923,
+          "last_final_ms_p50": 4146,
+          "after_wav_ms_p50": 2525,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 0,
+          "checks_passed": 6
+        },
+        "zh": {
+          "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+          "sent_ms": 21540,
+          "final_callbacks": 10,
+          "first_source_ms_p50": 814,
+          "first_translation_ms_p50": 1162,
+          "last_final_ms_p50": 2772,
+          "after_wav_ms_p50": 1362,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      },
+      "checkpoints": []
+    },
+    "before2": {
+      "wall_s": 45.65,
+      "cpu_s": 109.11,
+      "max_sampled_rss_mib": 4865.9,
+      "late_frames": 0,
+      "cycles": 1,
+      "inference": {
+        "en": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 10509.74
+            },
+            "repeat_preview_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "final_asr": {
+              "calls": 10,
+              "total_ms": 13385.67
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "preview_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "preview_mt": {
+              "calls": 10,
+              "total_ms": 2896.61
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "final_mt": {
+              "calls": 9,
+              "total_ms": 3298.95
+            }
+          }
+        },
+        "zh": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 1214.05
+            },
+            "repeat_preview_asr": {
+              "calls": 3,
+              "total_ms": 566.79
+            },
+            "final_asr": {
+              "calls": 10,
+              "total_ms": 1731.34
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 45.6
+            },
+            "preview_mt_wait": {
+              "calls": 12,
+              "total_ms": 20.89
+            },
+            "preview_mt": {
+              "calls": 12,
+              "total_ms": 4531.06
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 321.5
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 3294.57
+            }
+          }
+        }
+      },
+      "channels": {
+        "en": {
+          "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+          "sent_ms": 23820,
+          "final_callbacks": 8,
+          "first_source_ms_p50": 1829,
+          "first_translation_ms_p50": 2089,
+          "last_final_ms_p50": 4254,
+          "after_wav_ms_p50": 2698,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 2,
+          "checks_passed": 5
+        },
+        "zh": {
+          "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+          "sent_ms": 21540,
+          "final_callbacks": 10,
+          "first_source_ms_p50": 834,
+          "first_translation_ms_p50": 1253,
+          "last_final_ms_p50": 2943,
+          "after_wav_ms_p50": 1622,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      },
+      "checkpoints": []
+    },
+    "after2": {
+      "wall_s": 45.65,
+      "cpu_s": 117.24,
+      "max_sampled_rss_mib": 4897.6,
+      "late_frames": 0,
+      "cycles": 1,
+      "inference": {
+        "en": {
+          "reused_previews": 3,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 12522.88
+            },
+            "repeat_preview_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "pause_asr": {
+              "calls": 3,
+              "total_ms": 4357.8
+            },
+            "final_asr": {
+              "calls": 7,
+              "total_ms": 9890.36
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 4163.48
+            },
+            "preview_mt_wait": {
+              "calls": 8,
+              "total_ms": 0.0
+            },
+            "preview_mt": {
+              "calls": 8,
+              "total_ms": 2314.41
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 0.01
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 3723.9
+            }
+          }
+        },
+        "zh": {
+          "reused_previews": 1,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 10,
+              "total_ms": 1227.41
+            },
+            "repeat_preview_asr": {
+              "calls": 2,
+              "total_ms": 462.75
+            },
+            "pause_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "final_asr": {
+              "calls": 9,
+              "total_ms": 1727.99
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 52.08
+            },
+            "preview_mt_wait": {
+              "calls": 11,
+              "total_ms": 0.01
+            },
+            "preview_mt": {
+              "calls": 11,
+              "total_ms": 4727.34
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 12.6
+            },
+            "final_mt": {
+              "calls": 10,
+              "total_ms": 2994.4
+            }
+          }
+        }
+      },
+      "channels": {
+        "en": {
+          "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+          "sent_ms": 23820,
+          "final_callbacks": 9,
+          "first_source_ms_p50": 2098,
+          "first_translation_ms_p50": 2385,
+          "last_final_ms_p50": 4360,
+          "after_wav_ms_p50": 2923,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 1,
+          "checks_passed": 5
+        },
+        "zh": {
+          "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+          "sent_ms": 21540,
+          "final_callbacks": 10,
+          "first_source_ms_p50": 866,
+          "first_translation_ms_p50": 1308,
+          "last_final_ms_p50": 2815,
+          "after_wav_ms_p50": 1469,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      },
+      "checkpoints": []
+    },
+    "before-stream": {
+      "wall_s": 69.84,
+      "cpu_s": 242.06,
+      "max_sampled_rss_mib": 4984.6,
+      "late_frames": 0,
+      "cycles": 4,
+      "inference": {
+        "en": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 2,
+              "total_ms": 4620.35
+            },
+            "repeat_preview_asr": {
+              "calls": 1,
+              "total_ms": 5257.91
+            },
+            "final_asr": {
+              "calls": 9,
+              "total_ms": 43492.89
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 7774.42
+            },
+            "preview_mt_wait": {
+              "calls": 1,
+              "total_ms": 0.0
+            },
+            "preview_mt": {
+              "calls": 1,
+              "total_ms": 292.3
+            },
+            "final_mt_wait": {
+              "calls": 11,
+              "total_ms": 2046.61
+            },
+            "final_mt": {
+              "calls": 34,
+              "total_ms": 7204.79
+            }
+          }
+        },
+        "zh": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 16,
+              "total_ms": 3323.27
+            },
+            "repeat_preview_asr": {
+              "calls": 3,
+              "total_ms": 1162.74
+            },
+            "final_asr": {
+              "calls": 12,
+              "total_ms": 6503.92
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 12,
+              "total_ms": 0.01
+            },
+            "preview_mt_wait": {
+              "calls": 16,
+              "total_ms": 534.43
+            },
+            "preview_mt": {
+              "calls": 16,
+              "total_ms": 14757.69
+            },
+            "final_mt_wait": {
+              "calls": 12,
+              "total_ms": 7321.53
+            },
+            "final_mt": {
+              "calls": 12,
+              "total_ms": 7397.94
+            }
+          }
+        }
+      },
+      "channels": {
+        "en": {
+          "sha256": "8d29c02d0d06f6e7112b633e7c112a451336d2be39ea7beafb17ed65e5781845",
+          "sent_ms": 67320,
+          "final_callbacks": 34,
+          "first_source_ms_p50": 2103,
+          "first_translation_ms_p50": 2395,
+          "last_final_ms_p50": 67034,
+          "after_wav_ms_p50": 194
+        },
+        "zh": {
+          "sha256": "1923577c14c43b2dd0a84367de4e2a9c402b0112d8946d15d458be406136a756",
+          "sent_ms": 58500,
+          "final_callbacks": 12,
+          "first_source_ms_p50": 919,
+          "first_translation_ms_p50": 1457,
+          "last_final_ms_p50": 67033,
+          "after_wav_ms_p50": 2804
+        }
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 30.0,
+          "cpu_s": 105.16,
+          "rss_mib": 4861.8,
+          "channels": {
+            "en": {
+              "finals": 8,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 3,
+              "max_gap_ms": 17105
+            },
+            "zh": {
+              "finals": 4,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 10063,
+              "since_final_ms": 3057,
+              "max_gap_ms": 11154
+            }
+          }
+        },
+        {
+          "elapsed_s": 60.0,
+          "cpu_s": 208.17,
+          "rss_mib": 4880.6,
+          "channels": {
+            "en": {
+              "finals": 26,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 7085,
+              "max_gap_ms": 17105
+            },
+            "zh": {
+              "finals": 10,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 7600,
+              "since_final_ms": 2001,
+              "max_gap_ms": 11154
+            }
+          }
+        },
+        {
+          "elapsed_s": 69.84,
+          "cpu_s": 242.06,
+          "rss_mib": 4905.3,
+          "channels": {
+            "en": {
+              "finals": 34,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 2808,
+              "max_gap_ms": 17105
+            },
+            "zh": {
+              "finals": 12,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 3792,
+              "since_final_ms": 2808,
+              "max_gap_ms": 11154
+            }
+          }
+        }
+      ]
+    },
+    "after-stream": {
+      "wall_s": 69.84,
+      "cpu_s": 241.55,
+      "max_sampled_rss_mib": 4950.8,
+      "late_frames": 0,
+      "cycles": 4,
+      "inference": {
+        "en": {
+          "reused_previews": 0,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 2,
+              "total_ms": 4912.82
+            },
+            "repeat_preview_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "pause_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "final_asr": {
+              "calls": 9,
+              "total_ms": 48581.1
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 10,
+              "total_ms": 2241.86
+            },
+            "preview_mt_wait": {
+              "calls": 1,
+              "total_ms": 0.0
+            },
+            "preview_mt": {
+              "calls": 1,
+              "total_ms": 283.95
+            },
+            "final_mt_wait": {
+              "calls": 10,
+              "total_ms": 3189.22
+            },
+            "final_mt": {
+              "calls": 33,
+              "total_ms": 7137.58
+            }
+          }
+        },
+        "zh": {
+          "reused_previews": 2,
+          "stages": {
+            "first_preview_asr": {
+              "calls": 18,
+              "total_ms": 4419.99
+            },
+            "repeat_preview_asr": {
+              "calls": 2,
+              "total_ms": 686.05
+            },
+            "pause_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "final_asr": {
+              "calls": 9,
+              "total_ms": 6067.84
+            },
+            "whole_asr": {
+              "calls": 0,
+              "total_ms": 0.0
+            },
+            "decode_wait": {
+              "calls": 11,
+              "total_ms": 257.77
+            },
+            "preview_mt_wait": {
+              "calls": 15,
+              "total_ms": 1320.09
+            },
+            "preview_mt": {
+              "calls": 14,
+              "total_ms": 17306.55
+            },
+            "final_mt_wait": {
+              "calls": 11,
+              "total_ms": 10231.33
+            },
+            "final_mt": {
+              "calls": 11,
+              "total_ms": 11173.44
+            }
+          }
+        }
+      },
+      "channels": {
+        "en": {
+          "sha256": "8d29c02d0d06f6e7112b633e7c112a451336d2be39ea7beafb17ed65e5781845",
+          "sent_ms": 67320,
+          "final_callbacks": 33,
+          "first_source_ms_p50": 1970,
+          "first_translation_ms_p50": 2254,
+          "last_final_ms_p50": 68382,
+          "after_wav_ms_p50": 1542
+        },
+        "zh": {
+          "sha256": "1923577c14c43b2dd0a84367de4e2a9c402b0112d8946d15d458be406136a756",
+          "sent_ms": 58500,
+          "final_callbacks": 11,
+          "first_source_ms_p50": 956,
+          "first_translation_ms_p50": 1413,
+          "last_final_ms_p50": 67129,
+          "after_wav_ms_p50": 2899
+        }
+      },
+      "checkpoints": [
+        {
+          "elapsed_s": 30.0,
+          "cpu_s": 99.2,
+          "rss_mib": 4854.2,
+          "channels": {
+            "en": {
+              "finals": 11,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 4737,
+              "max_gap_ms": 12765
+            },
+            "zh": {
+              "finals": 4,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 7745,
+              "since_final_ms": 5375,
+              "max_gap_ms": 12309
+            }
+          }
+        },
+        {
+          "elapsed_s": 60.01,
+          "cpu_s": 203.64,
+          "rss_mib": 4864.7,
+          "channels": {
+            "en": {
+              "finals": 25,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 3995,
+              "max_gap_ms": 12765
+            },
+            "zh": {
+              "finals": 8,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 4391,
+              "since_final_ms": 10617,
+              "max_gap_ms": 12309
+            }
+          }
+        },
+        {
+          "elapsed_s": 69.84,
+          "cpu_s": 241.55,
+          "rss_mib": 4857.1,
+          "channels": {
+            "en": {
+              "finals": 33,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 1460,
+              "max_gap_ms": 12765
+            },
+            "zh": {
+              "finals": 11,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 3888,
+              "since_final_ms": 2713,
+              "max_gap_ms": 12309
+            }
+          }
+        }
+      ]
+    }
+  },
+  "interpretation": [
+    "Instrumented short pair: English finals 7/10 before and 10/10 after. Independent rerun: 8/10 before and 9/10 after, while CPU rose 109.11 to 117.24 s and first-translation P50 2089 to 2385 ms.",
+    "First short pair used exact-input reuse 6 times; pause-ASR ran 6 times and regular final ASR 4 times. Workload-specific, not reliable aggregate speedup.",
+    "Continuous 4 cycles: English final callbacks 34 before and 33 after; CPU 242.06 and 241.55 seconds; RSS 4984.6 and 4857.1 MiB. Work/queue remained at cutoff. Callback count is not semantic coverage; no-regression gate failed.",
+    "Co-runner was bounded but host load varied; cannot attribute all changes to the patch.",
+    "No real gameplay, physical loopback, subtitle rendering, frame pacing, GPU, Japanese/Korean or long-term queue stability was verified."
+  ],
+  "verification": {
+    "focused_pytest": "192 passed",
+    "full_pytest": "797 passed, 8 warnings in 341.16 s",
+    "ruff": "passed",
+    "ruff_format": "201 files already formatted",
+    "mypy": "117 source files, no issues",
+    "game_quality_rules": "failed={}",
+    "git_diff_check": "passed"
+  },
+  "snapshot": "isolated source/test/script copies under /tmp/soundferry-check.4NsEpd/heavy; original uncommitted repository changes preserved"
+}

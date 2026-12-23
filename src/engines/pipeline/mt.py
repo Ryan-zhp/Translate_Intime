@@ -157,7 +157,7 @@ class MyMemoryMt:
 
 
 class AutoMt:
-    """Prefer NLLB (local), then Argos, then MyMemory as optional fallbacks."""
+    """Only explicit auto or MyMemory selection permits online text translation."""
 
     def __init__(
         self,
@@ -174,19 +174,29 @@ class AutoMt:
             model_id=nllb_model or "", device_preference=device_preference
         )
         self._argos = argos or ArgosMt()
-        self._mymemory = mymemory or MyMemoryMt()
+        self._mymemory = (
+            (mymemory or MyMemoryMt()) if self._prefer in ("auto", "mymemory") else None
+        )
         self._started = False
         self._fallback_logged = False
 
     @property
+    def primary_ready(self) -> bool:
+        return self._nllb.configured
+
+    @property
     def configured(self) -> bool:
         if self._prefer == "nllb":
-            return self._nllb.configured
+            return self._nllb.configured or self._argos.configured
         if self._prefer == "argos":
             return self._argos.configured
         if self._prefer == "mymemory":
-            return self._mymemory.configured
-        return self._nllb.configured or self._argos.configured or self._mymemory.configured
+            return self._mymemory is not None and self._mymemory.configured
+        return (
+            self._nllb.configured
+            or self._argos.configured
+            or (self._mymemory is not None and self._mymemory.configured)
+        )
 
     @property
     def warming_up(self) -> bool:
@@ -198,27 +208,24 @@ class AutoMt:
         self._started = True
         if self._prefer in ("auto", "nllb"):
             self._nllb.start()
-        if self._prefer in ("auto", "argos"):
+        if self._prefer in ("auto", "argos", "nllb"):
             self._argos.start()
-        if self._prefer in ("auto", "mymemory"):
-            self._mymemory.start()
-        # Always prepare fallbacks for auto/nllb when primary not ready later.
-        if self._prefer == "nllb":
-            self._argos.start()
+        if self._mymemory is not None:
             self._mymemory.start()
 
     def stop(self) -> None:
         self._started = False
         self._nllb.stop()
         self._argos.stop()
-        self._mymemory.stop()
+        if self._mymemory is not None:
+            self._mymemory.stop()
 
     def translate(self, text: str, *, source_lang: str, target_lang: str) -> str | None:
         if not text or not self._started:
             return None
         if self._prefer == "argos":
             return self._argos.translate(text, source_lang=source_lang, target_lang=target_lang)
-        if self._prefer == "mymemory":
+        if self._prefer == "mymemory" and self._mymemory is not None:
             return self._mymemory.translate(text, source_lang=source_lang, target_lang=target_lang)
 
         # auto / nllb: NLLB first
@@ -233,6 +240,8 @@ class AutoMt:
             (self._argos, "Argos"),
             (self._mymemory, "MyMemory"),
         ):
+            if backend is None:
+                continue
             out = backend.translate(text, source_lang=source_lang, target_lang=target_lang)
             if out:
                 if not self._fallback_logged:

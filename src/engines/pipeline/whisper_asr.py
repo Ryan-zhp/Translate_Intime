@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from src.engines.pipeline.cpu_budget import cpu_budget
 from src.engines.pipeline.model_manifests import WHISPER
 from src.utils.logger import logger
 from src.utils.resource_paths import model_resource_root
@@ -27,6 +28,10 @@ _LOG_INTERVAL_SEC = 30.0
 # 模型注册表: model_id → whisper 模型大小 + 元信息
 # faster-whisper 模型大小: tiny / base / small / medium / large-v3
 _MODEL_REGISTRY: dict[str, dict[str, Any]] = {
+    "faster-whisper-large-v3-turbo": {
+        "title": "Whisper large-v3 turbo 多语言",
+        "whisper_size": "large-v3-turbo",
+    },
     "faster-whisper-medium": {
         "title": "Whisper medium 多语言",
         "whisper_size": "medium",
@@ -115,6 +120,7 @@ class FasterWhisperAsr:
         self._hotwords = [w.strip() for w in (hotwords or []) if w and w.strip()]
 
         self._model: Any = None
+        self._preview_supported = True
         self._loading = False
         self._ready = False
         self._failed = False
@@ -128,6 +134,10 @@ class FasterWhisperAsr:
     @property
     def warming_up(self) -> bool:
         return self._loading and not self._ready
+
+    @property
+    def preview_supported(self) -> bool:
+        return self._preview_supported
 
     @property
     def model_id(self) -> str:
@@ -183,7 +193,7 @@ class FasterWhisperAsr:
 
         # faster-whisper language 参数: "zh" / "en" / None(自动检测)
         lang = (language or "")[:2].lower()
-        lang_param = lang if lang in ("zh", "en", "ja", "ko") else None
+        lang_param = lang if lang in ("zh", "en", "ja", "ko", "fr", "de", "es", "ru") else None
 
         # 热词通过 initial_prompt 传入, 引导模型识别特定词汇.
         # Whisper 会将 prompt 作为前文上下文, 提升其中词汇的识别概率.
@@ -245,7 +255,11 @@ class FasterWhisperAsr:
             return False
 
         device = _resolve_device(self._device_preference)
+        # Re-decoding partial audio on CPU can occupy the model for several
+        # seconds and block a completed utterance. Use the resolved device.
+        self._preview_supported = not (device == "cpu" and self._whisper_size == "large-v3-turbo")
         compute_type = _resolve_compute_type(device)
+        threads = {"cpu_threads": cpu_budget().asr} if device == "cpu" else {}
         cache_dir = whisper_cache_dir(self._model_id)
 
         cache_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +269,8 @@ class FasterWhisperAsr:
         )
         local_dir = cache_dir / f"faster-whisper-{self._whisper_size}"
         manifest = WHISPER[self._whisper_size]
-        if not manifest.ready(local_dir):
+        ready = manifest.ready(local_dir)
+        if not ready and self._whisper_size != "large-v3-turbo":
             try:
                 # Caches made by older versions used faster-whisper's own HF cache layout
                 self._model = WhisperModel(
@@ -264,16 +279,25 @@ class FasterWhisperAsr:
                     compute_type=compute_type,
                     download_root=str(cache_dir),
                     local_files_only=True,
+                    **threads,
                 )
             except Exception:
+                self._model = None
+        if self._model is None:
+            if not ready:
                 info = _MODEL_REGISTRY.get(self._model_id, {})
                 manifest.fetch(
                     local_dir,
                     label=str(info.get("title") or self._model_id),
                     key=f"asr:{self._model_id}",
                 )
-        if self._model is None:
-            self._model = WhisperModel(str(local_dir), device=device, compute_type=compute_type)
+            self._model = WhisperModel(
+                str(local_dir),
+                device=device,
+                compute_type=compute_type,
+                local_files_only=True,
+                **threads,
+            )
 
         logger.info(
             f"faster-whisper ASR (offline) device={device} compute={compute_type} "

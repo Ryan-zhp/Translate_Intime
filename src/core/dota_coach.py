@@ -8,6 +8,8 @@ from typing import Any
 import httpx
 from PyQt6.QtCore import QObject, pyqtSignal
 
+from src.utils import offline
+
 DEFAULT_COACH_URL = "http://127.0.0.1:3001/ai/ask"
 
 
@@ -34,6 +36,8 @@ class DotaCoachBridge(QObject):
         source: str = "voice",
     ) -> bool:
         """Start a background ask. Returns False if already busy / empty text."""
+        if offline.enabled():
+            return False
         question = (text or "").strip()
         if not question or question == "…":
             return False

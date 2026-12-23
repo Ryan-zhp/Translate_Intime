@@ -28,7 +28,10 @@ class _SlowPipeline:
     def can_start(self) -> tuple[bool, str]:
         return True, ""
 
-    def start_channel(self, direction: Direction, *, play_voice: bool) -> None:
+    def silence_mic(self) -> None:
+        pass
+
+    def start_channel(self, direction: Direction, *, play_voice: bool, mic_control=None) -> None:
         self.started_on.append(threading.current_thread().name)
         time.sleep(0.4)
         if self.fail or direction == self.fail_on:
@@ -174,7 +177,7 @@ def test_typed_translate_and_transcripts_are_embedded_pages(window) -> None:
 
     window._nav_group_buttons.button(mw._PAGE_TYPED).click()
     assert window._pages.currentIndex() == mw._PAGE_TYPED
-    assert window._page_title.text() == "书信"
+    assert window._page_title.text() == "文本翻译"
 
     window._nav_group_buttons.button(mw._PAGE_TRANSCRIPTS).click()
     assert window._pages.currentIndex() == mw._PAGE_TRANSCRIPTS
@@ -243,3 +246,57 @@ def test_merged_mode_links_the_two_show_switches(window) -> None:
     assert window._chk_show_mic.text() == "显示浮层"
     window._chk_show_mic.setChecked(False)
     assert window._chk_show_game.isChecked() is True
+
+
+def test_application_disconnect_only_stops_game(window, qtbot, monkeypatch):
+    from src.audio.application_capture import ApplicationTarget
+
+    pipeline = _SlowPipeline()
+    pipeline.active.update([Direction.INBOUND, Direction.OUTBOUND])
+    window._pipeline = pipeline
+    window._config = window._config.model_copy(update={"capture_backend": "application"})
+    window._show_applications([ApplicationTarget("pipewire", 42, 77, "Game")], "")
+    window._cmb_application.setCurrentIndex(1)
+    messages = []
+    monkeypatch.setattr(window, "_on_error", messages.append)
+    window._on_channel_lost(Direction.INBOUND.value, "应用已退出")
+    qtbot.waitUntil(lambda: not window._channel_busy, timeout=3000)
+    assert messages == ["应用已退出"]
+    assert pipeline.active == {Direction.OUTBOUND}
+    assert window._cmb_application.currentData() is None
+
+
+def test_local_hold_focus_loss_and_mute_do_not_stop_game(window, qtbot, monkeypatch):
+    from PyQt6.QtCore import Qt
+
+    pipeline = _SlowPipeline()
+    pipeline.active.add(Direction.INBOUND)
+    _use(window, pipeline)
+    window._config = window._config.model_copy(update={"mic_mode": "hold"})
+    monkeypatch.setattr(window._mic_hold, "_start_global", lambda: None)
+    window._on_channel_toggle("mic")
+    qtbot.waitUntil(lambda: not window._channel_busy, timeout=3000)
+    control = window._mic_control
+    assert control and not control.stamp() and window._mic_local_only
+    window._mic_focus_changed(Qt.ApplicationState.ApplicationActive)
+    window._mic_hold.key_down("f10")
+    assert control.stamp()
+    window._mic_focus_changed(Qt.ApplicationState.ApplicationInactive)
+    assert not control.stamp()
+    window._on_hotkey("mute_mic")
+    assert control.closed and window._mic_control is None
+    qtbot.waitUntil(lambda: not window._channel_busy, timeout=3000)
+    assert pipeline.active == {Direction.INBOUND}
+    assert window._cmb_mic_mode.isEnabled()
+
+
+def test_emergency_mute_while_mic_is_connecting(window, qtbot):
+    pipeline = _SlowPipeline()
+    _use(window, pipeline)
+    window._on_channel_toggle("mic")
+    control = window._mic_control
+    assert control and window._btn_mute.isEnabled()
+    window._btn_mute.click()
+    assert control.closed and not window._btn_mute.isEnabled()
+    qtbot.waitUntil(lambda: not window._channel_busy, timeout=3000)
+    assert not pipeline.active

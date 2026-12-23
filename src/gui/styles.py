@@ -700,6 +700,37 @@ QPushButton#dangerButton:disabled {{
     color: {t.muted};
 }}
 
+QPushButton#modelPreset {{
+    background-color: {t.surface};
+    color: {t.text};
+    border: 1px solid {t.border};
+    border-radius: 9px;
+    padding: 7px 12px;
+}}
+QPushButton#modelPreset:hover, QPushButton#modelPreset:focus {{
+    border-color: {t.accent};
+}}
+QPushButton#modelPreset:checked {{
+    background-color: {t.accent_soft};
+    color: {t.accent};
+    border-color: {t.accent};
+    font-weight: 600;
+}}
+QPushButton#modelPreset:disabled {{ color: {t.muted}; }}
+
+QPushButton#sectionToggle {{
+    background-color: transparent;
+    color: {t.text};
+    border: none;
+    padding: 2px 0;
+    text-align: left;
+    font-size: 14px;
+    font-weight: 700;
+}}
+QPushButton#sectionToggle:hover, QPushButton#sectionToggle:focus {{
+    color: {t.accent};
+}}
+
 QPushButton#ghostButton {{
     background-color: {t.surface};
     color: {t.text};

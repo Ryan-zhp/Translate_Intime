@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from src.core.latency import AudioTrace, WriteMetrics
 from src.models.enums import Direction
 
 EngineMode = Literal["volc", "economy"]
@@ -25,6 +26,8 @@ class EngineCallbacks:
     should_defer_rotate: Callable[[Direction], bool]
     # The engine can no longer serve this direction (e.g. reconnects exhausted).
     on_channel_lost: Callable[[Direction, str], None] | None = None
+    write_metrics: WriteMetrics | None = None
+    on_traced_audio: Callable[[Direction, bytes, AudioTrace], None] | None = None
 
 
 class TranslationEngine(Protocol):

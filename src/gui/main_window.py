@@ -9,14 +9,13 @@ import shutil
 import sys
 import threading
 import time
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, override
 
-from PyQt6.QtCore import QEvent, QObject, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import (
     QCloseEvent,
     QColor,
@@ -57,10 +56,9 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from src.audio.application_capture import ApplicationTarget, list_applications
 from src.audio.device_guard import (
-    detect_vb_cable_link,
     find_preferred_system_loopback,
-    find_preferred_vb_output,
     is_vb_cable_capture,
     is_vb_cable_input,
     is_virtual_or_loopback_input,
@@ -72,6 +70,10 @@ from src.audio.device_guard import (
 from src.core.audio_capture import AudioCapture
 from src.core.audio_player import AudioPlayer
 from src.core.dota_coach import DEFAULT_COACH_URL, DotaCoachBridge
+from src.core.local_profiles import LocalProfile, ProfileContext
+from src.core.mic_control import MicControl, mic_problem
+from src.core.model_management import remove_model, selected_sources
+from src.core.model_settings import apply_model_storage, check_model_dir
 from src.core.music_share import (
     MusicSharePlayer,
     PreparedMusicTrack,
@@ -79,23 +81,28 @@ from src.core.music_share import (
     prepare_music_track,
 )
 from src.core.pipeline import TranslationPipeline
+from src.core.quick_setup import Endpoint, SetupChoices
 from src.core.usage_tracker import UsageState, UsageTracker
 from src.core.volc_engine import VOLC_VOICE_OPTIONS
 from src.engines.pipeline.llm_mt import HYMT_MODELS, hymt_model
+from src.engines.pipeline.model_catalog import resolve_asr_model, supports_asr_language
 from src.engines.pipeline.model_sources import (
     ModelSource,
     asr_source,
-    format_source,
     hymt_source,
     kokoro_source,
     melo_source,
     nllb_source,
     silero_source,
-    source_tooltip,
 )
 from src.engines.pipeline.qwen_asr import QWEN_ASR_MODELS
+from src.gui.channel_operations import ChannelOperations
+from src.gui.local_profiles import ProfilePicker
+from src.gui.model_actions import ModelActions
+from src.gui.model_source_row import ModelSourceRow
 from src.gui.music_sidebar import MusicSidebarOverlay
 from src.gui.phrase_overlay import PhraseOverlay
+from src.gui.quick_setup import DeviceOptions, QuickSetupDialog
 from src.gui.settings_dirty import wire_dirty_tracking
 from src.gui.styles import (
     get_stylesheet,
@@ -105,7 +112,7 @@ from src.gui.styles import (
     resolve_theme,
     theme_choices,
 )
-from src.gui.subtitle_overlay import MERGED_KEY, SubtitleOverlay
+from src.gui.subtitle_overlay import MERGED_KEY, Caption, SubtitleOverlay
 from src.gui.toast import show_toast
 from src.models.config import (
     AppConfigModel,
@@ -116,7 +123,7 @@ from src.models.config import (
 )
 from src.models.enums import Direction
 from src.models.subtitle import SubtitleEntry
-from src.utils import download_progress
+from src.utils import download_progress, offline
 from src.utils.config_manager import (
     SECRET_FIELDS,
     load_config,
@@ -143,12 +150,6 @@ class _UsageBridge(QObject):
 
 class _PreviewBridge(QObject):
     message = pyqtSignal(str)
-
-
-class _ChannelOpBridge(QObject):
-    """Delivers a finished channel start/stop back to the Qt thread."""
-
-    finished = pyqtSignal(object)  # Callable[[], None]
 
 
 class _MusicBridge(QObject):
@@ -196,15 +197,7 @@ _LANG_LABELS = [
     ("한국어 ko", "ko"),
 ]
 
-_PAGE_TITLES = (
-    ("渡入·听", "游戏字幕：听游戏里的外语，实时显示中文字幕浮层"),
-    ("渡出·说", "麦克风同传：对着麦克风说话，实时译成外语，可播放到虚拟声卡进游戏"),
-    ("点歌台", "音乐分享：选一个文件夹作曲库，把音乐播到虚拟声卡给队友听"),
-    ("设置", "字幕外观、翻译引擎、推理设备与助手"),
-    ("书信", "打字翻译：输入文字 → 翻译 → 朗读（独立通道，不影响同传）"),
-    ("航海日志", "翻译记录：按会话查看、搜索并导出字幕"),
-    ("锦囊", "常用语：点一下就输入到游戏聊天框，可自动翻译成外语"),
-)
+_PAGE_TITLES = ("游戏字幕", "麦克风翻译", "音乐播放", "设置", "文本翻译", "翻译记录", "常用语")
 _PAGE_TYPED = 4
 _PAGE_TRANSCRIPTS = 5
 _PAGE_PHRASES = 6
@@ -215,6 +208,20 @@ def _module_available(name: str) -> bool:
         return importlib.util.find_spec(name) is not None
     except (ImportError, ValueError):
         return False
+
+
+def _qwen_dependency_problem() -> str:
+    missing = [name for name in ("torch", "transformers") if not _module_available(name)]
+    if missing:
+        return _missing_runtime(" / ".join(missing))
+    # Avoid importing torch or transformers on the GUI thread. Frozen packages may
+    # store modules in a PyInstaller archive rather than on the filesystem.
+    if not getattr(sys, "frozen", False):
+        spec = importlib.util.find_spec("transformers")
+        paths = spec.submodule_search_locations if spec else None
+        if paths and not any((Path(path) / "models" / "qwen3_asr").is_dir() for path in paths):
+            return "transformers 不支持 Qwen3-ASR"
+    return ""
 
 
 def _missing_runtime(name: str) -> str:
@@ -237,11 +244,24 @@ class MainWindow(QMainWindow):
             logger.error(f"Configuration load failed; preserving stored credentials: {exc}")
             self._config = AppConfigModel()
             self._config_load_error = str(exc)
-        self._apply_model_storage()
+        if self._config.offline_on_start or hasattr(self, "_config_load_error"):
+            offline.enable()
+        if offline.enabled():
+            self.setWindowTitle("声渡 SoundFerry · 离线模式")
+        apply_model_storage(self._config)
 
         self._theme: ThemeKey = self._config.theme_mode
         self._active_theme = resolve_theme(self._theme)
         self._pipeline: TranslationPipeline | None = None
+        self._mic_control: MicControl | None = None
+        self._mic_hold = HoldKeyListener(self, prefer_global=True)
+        # Gate microphone data on the input event thread, not after a busy Qt event loop.
+        self._mic_hold.pressed.connect(self._update_mic_state)
+        self._mic_hold.released.connect(self._update_mic_state)
+        self._mic_local_only = False
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.applicationStateChanged.connect(self._mic_focus_changed)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._on_process_tick)
         self._timer.setInterval(30)
@@ -297,12 +317,11 @@ class MainWindow(QMainWindow):
         usage_path = resolve_log_dir(self._config.log_dir) / "usage_data.json"
         # Engine connects (Volc WebSocket) and device teardown can take seconds;
         # one worker keeps channel operations ordered and off the Qt thread.
-        self._channel_ops = ThreadPoolExecutor(max_workers=1, thread_name_prefix="channel-op")
-        # Pending operations per channel ("mic"/"game"); zero counts are removed.
-        self._channel_busy: Counter[str] = Counter()
-        self._channel_bridge = _ChannelOpBridge(self)
-        self._channel_bridge.finished.connect(lambda done: done())
+        self._channel_ops = ChannelOperations(self, self._refresh_channel_buttons, self._append_log)
+        self._channel_busy = self._channel_ops.busy
         self._closing = False
+        self._setup_dialog: QuickSetupDialog | None = None
+        self._pending_setup: Future[str] | None = None
         self._error_box: QMessageBox | None = None
         self._error_repeats = 0
         self._preview_bridge = _PreviewBridge(self)
@@ -319,11 +338,14 @@ class MainWindow(QMainWindow):
         self._lang_signals_wired = False
         self._current_tab_index = 0
         self._typed_languages_set = False
+        self._model_idle_since: float | None = None
+        self._warming_local = False
         self._model_loading_names: tuple[str, ...] = ()
         self._download_rows: dict[str, tuple[QWidget, QLabel, QProgressBar]] = {}
         self._download_states: dict[str, str] = {}
         self._download_status_active = False
-        self._source_updaters: list[Callable[[], None]] = []
+        self._model_checks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-check")
+        self._model_rows: dict[ModelSourceRow, Callable[[], ModelSource | None]] = {}
         self._wheel_filter = _WheelBlockFilter(self)
 
         self._setup_ui()
@@ -341,18 +363,16 @@ class MainWindow(QMainWindow):
         self._load_config_into_ui()
         self._start_resource_monitor()
         self._apply_hotkeys()
-        self._refresh_usage_chip(self._usage_tracker.state)
         self._update_save_button()
         self._dirty_timer = QTimer(self)
         self._dirty_timer.setInterval(700)
         self._dirty_timer.timeout.connect(self._update_save_button)
+        self._dirty_timer.timeout.connect(self._poll_local_runtime)
         self._dirty_timer.start()
-        self._append_log("界面已就绪")
         if getattr(self, "_config_load_error", ""):
-            message = f"配置文件无法读取，已使用默认设置：{self._config_load_error}"
+            message = f"配置文件无法读取，本次使用离线模式和默认设置：{self._config_load_error}"
             self._append_log(message)
             show_toast("配置文件损坏，已使用默认设置（原文件已备份）", ms=6000)
-        self._append_log("提示：设置修改后点右上角「保存」生效")
 
     # ------------------------------------------------------------------ UI
     def _setup_ui(self) -> None:
@@ -407,6 +427,14 @@ class MainWindow(QMainWindow):
         self._chk_show_game.toggled.connect(self._on_show_game_toggled)
         self._chk_enable_mic.toggled.connect(self._on_enable_toggled)
         self._chk_enable_game.toggled.connect(self._on_enable_toggled)
+        for control in (
+            self._chk_play_mic,
+            self._chk_play_game,
+            self._chk_enable_mic,
+            self._chk_enable_game,
+        ):
+            control.toggled.connect(self._refresh_settings_usage)
+        self._cmb_mic_mode.currentIndexChanged.connect(self._refresh_settings_usage)
         self._wire_dirty_tracking()
         self._on_enable_toggled()
 
@@ -470,40 +498,40 @@ class MainWindow(QMainWindow):
         self._nav_group_buttons.setExclusive(True)
         self._nav_buttons: list[QPushButton] = []
 
-        def add_page(text: str, index: int) -> None:
-            button = self._nav_item(text, checkable=True)
+        def add_page(icon: str, index: int) -> None:
+            button = self._nav_item(f"{icon}   {_PAGE_TITLES[index]}", checkable=True)
             button.clicked.connect(lambda _=False, i=index: self._on_nav_clicked(i))
             self._nav_group_buttons.addButton(button, index)
             self._nav_buttons.append(button)
             layout.addWidget(button)
 
         layout.addWidget(self._nav_group("同传"))
-        add_page("◉   渡入·听", 0)
-        add_page("◎   渡出·说", 1)
-        add_page("♪   点歌台", 2)
+        add_page("◉", 0)
+        add_page("◎", 1)
+        add_page("♪", 2)
 
         layout.addWidget(self._nav_group("工具"))
-        add_page("✎   书信", _PAGE_TYPED)
-        add_page("☰   航海日志", _PAGE_TRANSCRIPTS)
-        add_page("❝   锦囊", _PAGE_PHRASES)
+        add_page("✎", _PAGE_TYPED)
+        add_page("☰", _PAGE_TRANSCRIPTS)
+        add_page("❝", _PAGE_PHRASES)
         self._btn_adjust = self._nav_item(
             "▣   调整字幕",
-            "不开通道也能调出字幕浮层，摆好位置和大小。\n"
-            "锁定后的浮层点击穿透、鼠标点不到，要在这里解锁；调好后在浮层上双击重新锁定。",
+            "拖动定位，右下角调整范围，双击完成。",
         )
         self._btn_adjust.clicked.connect(self._on_preview_overlays)
         layout.addWidget(self._btn_adjust)
-        self._btn_detect_cable = self._nav_item(
-            "⇆   检测虚拟声卡", "一键检测 VB-Cable / 虚拟声卡链路是否完整"
-        )
-        self._btn_detect_cable.clicked.connect(self._on_detect_vb_cable)
-        layout.addWidget(self._btn_detect_cable)
+        setup = self._nav_item("◇   快速设置", "选择使用场景、语言、性能和音频设备")
+        setup.clicked.connect(lambda: self.open_quick_setup())
+        layout.addWidget(setup)
+        diagnostics = self._nav_item("⇆   设备诊断", "测麦克风音量、检查虚拟线、试听耳机")
+        diagnostics.clicked.connect(lambda: self.open_quick_setup(diagnostics_only=True))
+        layout.addWidget(diagnostics)
 
         layout.addWidget(self._nav_group("系统"))
         self._btn_hotkeys = self._nav_item("⌨   快捷键", "自定义全局快捷键")
         self._btn_hotkeys.clicked.connect(self._on_edit_hotkeys)
         layout.addWidget(self._btn_hotkeys)
-        add_page("⚙   设置", 3)
+        add_page("⚙", 3)
 
         layout.addStretch(1)
         layout.addWidget(self._field_label("主题"))
@@ -524,65 +552,32 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        titles = QVBoxLayout()
-        titles.setSpacing(2)
         self._page_title = QLabel()
         self._page_title.setObjectName("pageTitle")
-        titles.addWidget(self._page_title)
-        self._page_subtitle = QLabel()
-        self._page_subtitle.setObjectName("appSubtitle")
-        titles.addWidget(self._page_subtitle)
-        layout.addLayout(titles)
+        layout.addWidget(self._page_title)
         layout.addStretch()
         layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-
-        self._badge = QLabel("Idle")
-        self._badge.setObjectName("badgeLabel")
-        layout.addWidget(self._badge)
-
-        self._status_label = QLabel("状态：空闲")
+        self._status_label = QLabel("空闲")
         self._status_label.setObjectName("pill")
+        self._status_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         layout.addWidget(self._status_label)
-
-        self._latency_label = QLabel("延迟：—")
-        self._latency_label.setObjectName("pill")
-        layout.addWidget(self._latency_label)
 
         self._btn_usage = QPushButton("用量 —")
         self._btn_usage.setObjectName("ghostButton")
-        self._btn_usage.setToolTip(
-            "本地累计 Token/费用（来自 AST UsageResponse）。\n"
-            "点击查看明细；设置里填 IAM AK/SK 可查询资源包剩余量。"
-        )
         self._btn_usage.clicked.connect(self._on_open_usage)
         layout.addWidget(self._btn_usage)
 
-        self._chk_advanced = QCheckBox("全部设备")
-        self._chk_advanced.setToolTip(
-            "「游戏声音」列表中也显示虚拟线缆捕获源（CABLE Output 等）。\n"
-            "一般不需要：选错会把自己的译文再翻译一遍。"
-        )
-        self._chk_advanced.toggled.connect(self._on_advanced_toggled)
-        layout.addWidget(self._chk_advanced)
-
-        self._btn_status_panel = QPushButton("◨ 面板")
-        self._btn_status_panel.setObjectName("iconButton")
+        self._btn_status_panel = QPushButton("运行详情")
+        self._btn_status_panel.setObjectName("ghostButton")
         self._btn_status_panel.setCheckable(True)
-        self._btn_status_panel.setChecked(True)
         self._btn_status_panel.setToolTip("显示 / 收起右侧运行状态面板")
         self._btn_status_panel.toggled.connect(self._on_status_panel_toggled)
         layout.addWidget(self._btn_status_panel)
 
         self._btn_save = QPushButton("保存")
         self._btn_save.setObjectName("accentButton")
-        self._btn_save.setToolTip(
-            "保存设置到本地，所有设置保存后生效。\n"
-            "浮层上的拖动、锁定、滚轮调整和字幕显隐开关是即时的，不需要保存。"
-        )
         self._btn_save.clicked.connect(self._on_save)
         layout.addWidget(self._btn_save)
-        for pill in (self._badge, self._status_label, self._latency_label):
-            pill.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         return bar
 
     def _build_game_column(self) -> QFrame:
@@ -591,19 +586,9 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        header = QHBoxLayout()
-        title = QLabel("翻译字幕")
-        title.setObjectName("sectionTitle")
-        header.addWidget(title)
-        header.addStretch()
-        self._chk_enable_game = QCheckBox("启用")
-        header.addWidget(self._chk_enable_game)
-        layout.addLayout(header)
-
-        tip = QLabel("听游戏里的外语 → 显示中文字幕（选「游戏声音」捕获设备）")
-        tip.setObjectName("appSubtitle")
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
+        self._chk_enable_game = QCheckBox("启用游戏字幕")
+        self._chk_enable_game.setToolTip("允许配置和启动此通道，不会自动开始采集。")
+        layout.addWidget(self._chk_enable_game, 0, Qt.AlignmentFlag.AlignLeft)
 
         form = QVBoxLayout()
         form.setSpacing(8)
@@ -630,7 +615,18 @@ class MainWindow(QMainWindow):
         lb_lay = QVBoxLayout(self._loopback_row)
         lb_lay.setContentsMargins(0, 0, 0, 0)
         lb_lay.setSpacing(4)
-        lb_lay.addWidget(self._field_label("游戏声音"))
+        self._chk_advanced = QCheckBox("全部设备")
+        self._chk_advanced.setToolTip(
+            "「游戏声音」列表中也显示虚拟线缆捕获源（CABLE Output 等）。\n"
+            "一般不需要：选错会把自己的译文再翻译一遍。"
+        )
+        self._chk_advanced.toggled.connect(self._on_advanced_toggled)
+
+        source_header = QHBoxLayout()
+        source_header.addWidget(self._field_label("游戏声音"))
+        source_header.addStretch()
+        source_header.addWidget(self._chk_advanced)
+        lb_lay.addLayout(source_header)
         self._cmb_loopback = QComboBox()
         self._prep_combo(self._cmb_loopback)
         self._cmb_loopback.setToolTip(
@@ -640,6 +636,19 @@ class MainWindow(QMainWindow):
             "不要选 CABLE Output（会与同传虚拟线冲突）"
         )
         lb_lay.addWidget(self._cmb_loopback)
+        self._application_row = QWidget()
+        app_layout = QHBoxLayout(self._application_row)
+        app_layout.setContentsMargins(0, 0, 0, 0)
+        self._cmb_application = QComboBox()
+        self._prep_combo(self._cmb_application)
+        self._cmb_application.addItem("请先播放声音并刷新应用", None)
+        self._cmb_application.setToolTip("只采集所选进程树或播放流。应用重启后请刷新并重新选择。")
+        self._btn_app_refresh = QPushButton("刷新应用")
+        self._btn_app_refresh.clicked.connect(self._refresh_applications)
+        app_layout.addWidget(self._cmb_application, 1)
+        app_layout.addWidget(self._btn_app_refresh)
+        self._application_row.hide()
+        lb_lay.addWidget(self._application_row)
         form.addWidget(self._loopback_row)
         layout.addLayout(form)
 
@@ -652,13 +661,13 @@ class MainWindow(QMainWindow):
         opts.addWidget(self._refresh_devices_button())
         layout.addLayout(opts)
 
-        self._game_preview = self._preview_box("游戏语音翻译字幕将显示在桌面浮层…")
-        layout.addWidget(self._game_preview, 1)
-
         self._btn_game = QPushButton("▶  开始字幕")
         self._btn_game.setObjectName("primaryButton")
         self._btn_game.clicked.connect(lambda: self._on_channel_toggle("game"))
         layout.addWidget(self._btn_game)
+        self._game_preview = self._preview_box()
+        layout.addWidget(self._game_preview)
+        layout.addStretch()
         return card
 
     def _build_mic_column(self) -> QFrame:
@@ -667,19 +676,9 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        header = QHBoxLayout()
-        title = QLabel("麦克风区域")
-        title.setObjectName("sectionTitle")
-        header.addWidget(title)
-        header.addStretch()
-        self._chk_enable_mic = QCheckBox("启用")
-        header.addWidget(self._chk_enable_mic)
-        layout.addLayout(header)
-
-        tip = QLabel("我对着麦克风说话 → 译成外语（可选播放到虚拟声卡进游戏）")
-        tip.setObjectName("appSubtitle")
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
+        self._chk_enable_mic = QCheckBox("启用麦克风翻译")
+        self._chk_enable_mic.setToolTip("允许配置和启动此通道，不会自动开始采集。")
+        layout.addWidget(self._chk_enable_mic, 0, Qt.AlignmentFlag.AlignLeft)
 
         form = QVBoxLayout()
         form.setSpacing(8)
@@ -690,11 +689,25 @@ class MainWindow(QMainWindow):
         self._cmb_input.setToolTip("选择你说话用的麦克风")
         form.addWidget(self._cmb_input)
 
+        from src.gui.hotkey_edit import HotkeyEdit
+
+        mode_row = QHBoxLayout()
+        self._cmb_mic_mode = QComboBox()
+        self._prep_combo(self._cmb_mic_mode)
+        self._cmb_mic_mode.addItem("持续翻译", "continuous")
+        self._cmb_mic_mode.addItem("按住翻译", "hold")
+        self._cmb_mic_mode.addItem("原声直通（不翻译）", "direct")
+        self._edt_mic_hold = HotkeyEdit(allow_single_key=True, allow_mouse=True)
+        self._edt_mic_hold.setToolTip("仅在按住时送入翻译，松开后播完译文。单次最多 30 秒。")
+        self._edt_mic_hold.capturing_changed.connect(self._capture_mic_binding)
+        mode_row.addWidget(self._cmb_mic_mode, 1)
+        mode_row.addWidget(self._edt_mic_hold, 1)
+        form.addLayout(mode_row)
         self._output_row = QWidget()
         out_lay = QVBoxLayout(self._output_row)
         out_lay.setContentsMargins(0, 0, 0, 0)
         out_lay.setSpacing(4)
-        out_lay.addWidget(self._field_label("译文播放到"))
+        out_lay.addWidget(self._field_label("语音输出到"))
         self._cmb_output = QComboBox()
         self._prep_combo(self._cmb_output)
         self._cmb_output.setToolTip(
@@ -703,6 +716,12 @@ class MainWindow(QMainWindow):
             "让游戏里队友听到：选虚拟声卡（如 CABLE Input / translator_virtual_sink）"
         )
         out_lay.addWidget(self._cmb_output)
+        self._cmb_monitor = QComboBox()
+        self._prep_combo(self._cmb_monitor)
+        self._cmb_monitor.setToolTip(
+            "仅监听自己的译文。主输出须为虚拟声卡，耳返请选择耳机，不能与游戏回采共用。"
+        )
+        out_lay.addWidget(self._cmb_monitor)
         form.addWidget(self._output_row)
 
         lang_row = QHBoxLayout()
@@ -737,13 +756,30 @@ class MainWindow(QMainWindow):
         opts.addWidget(self._refresh_devices_button())
         layout.addLayout(opts)
 
-        self._mic_preview = self._preview_box("麦克风翻译结果将显示在桌面浮层…")
-        layout.addWidget(self._mic_preview, 1)
+        self._mic_state = QLabel("麦克风已关闭")
+        self._mic_state.setWordWrap(True)
+        self._mic_state.hide()
+        layout.addWidget(self._mic_state)
+        self._cmb_mic_mode.currentIndexChanged.connect(self._sync_mic_mode)
+        self._sync_mic_mode()
 
         self._btn_mic = QPushButton("🎙  开启麦克风")
         self._btn_mic.setObjectName("primaryButton")
         self._btn_mic.clicked.connect(lambda: self._on_channel_toggle("mic"))
-        layout.addWidget(self._btn_mic)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._btn_mic, 1)
+        self._btn_mute = QPushButton("立即静音")
+        self._btn_mute.setObjectName("dangerButton")
+        self._btn_mute.setEnabled(False)
+        self._btn_mute.setToolTip(
+            "立即切断麦克风输入、清空待播语音并关闭麦克风通道；恢复需手动开启。"
+        )
+        self._btn_mute.clicked.connect(self._mute_mic)
+        buttons.addWidget(self._btn_mute)
+        layout.addLayout(buttons)
+        self._mic_preview = self._preview_box()
+        layout.addWidget(self._mic_preview)
+        layout.addStretch()
         return card
 
     def _build_music_column(self) -> QFrame:
@@ -751,21 +787,6 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
-
-        header = QHBoxLayout()
-        title = QLabel("音乐分享")
-        title.setObjectName("sectionTitle")
-        header.addWidget(title)
-        header.addStretch()
-        layout.addLayout(header)
-
-        tip = QLabel(
-            "选一个文件夹作曲库 → 下拉选歌 → 播到虚拟声卡给队友听。\n"
-            "播放后右侧会出现透明侧栏，可一键切歌。"
-        )
-        tip.setObjectName("appSubtitle")
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
 
         folder_row = QHBoxLayout()
         self._lbl_music_folder = QLabel("未选择文件夹")
@@ -858,6 +879,7 @@ class MainWindow(QMainWindow):
             lambda capturing: self._music_hold.set_enabled(not capturing)
         )
         self._cmb_music_mode.currentIndexChanged.connect(self._on_music_hold_settings_changed)
+        self._edt_music_hold.capturing_changed.connect(self._pause_mic_for_binding)
         self._edt_music_hold.combo_changed.connect(self._on_music_hold_settings_changed)
         self._spn_music_delay.valueChanged.connect(self._on_music_hold_settings_changed)
 
@@ -914,6 +936,7 @@ class MainWindow(QMainWindow):
 
         self._settings_stack = QStackedWidget()
         self._usage_pills: dict[str, QLabel] = {}
+        self._sections: dict[str, QPushButton] = {}
         for build in (
             self._build_settings_general,
             self._build_settings_cloud,
@@ -947,41 +970,45 @@ class MainWindow(QMainWindow):
             button.setChecked(True)
         self._settings_stack.updateGeometry()
 
+    def _disclosure(self, parent: QVBoxLayout, key: str, title: str) -> QVBoxLayout:
+        """Hide the container, never rebuild its editors or discard a draft."""
+        button = QPushButton()
+        button.setObjectName("sectionToggle")
+        button.setCheckable(True)
+        button.setAccessibleName(title)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sections[key] = button
+        body = QWidget()
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        def toggle(opened: bool) -> None:
+            button.setText(("▾  " if opened else "▸  ") + title)
+            body.setVisible(opened)
+
+        button.toggled.connect(toggle)
+        toggle(False)
+        parent.addWidget(button)
+        parent.addWidget(body)
+        return layout
+
     def _settings_card(
-        self,
-        parent: QVBoxLayout,
-        title: str,
-        *,
-        kind: str = "",
-        usage_key: str = "",
-        desc: str = "",
+        self, parent: QVBoxLayout, title: str, *, usage_key: str = "", desc: str = ""
     ) -> QVBoxLayout:
         card = self._card()
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         layout = QVBoxLayout(card)
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
-        header = QHBoxLayout()
-        header.setSpacing(8)
-        label = QLabel(title)
-        label.setObjectName("sectionTitle")
-        header.addWidget(label)
-        if kind:
-            tag = QLabel({"local": "本地", "cloud": "云端"}[kind])
-            tag.setObjectName("kindLocal" if kind == "local" else "kindCloud")
-            header.addWidget(tag, 0, Qt.AlignmentFlag.AlignVCenter)
-        header.addStretch(1)
         if usage_key:
-            pill = QLabel("未使用")
-            pill.setObjectName("usageOff")
-            header.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
-            self._usage_pills[usage_key] = pill
-        layout.addLayout(header)
+            layout = self._disclosure(layout, usage_key, title)
+        else:
+            label = QLabel(title)
+            label.setObjectName("sectionTitle")
+            layout.addWidget(label)
         if desc:
-            hint = QLabel(desc)
-            hint.setObjectName("fieldLabel")
-            hint.setWordWrap(True)
-            layout.addWidget(hint)
+            self._field_hint(layout, desc)
         parent.addWidget(card)
         return layout
 
@@ -992,47 +1019,55 @@ class MainWindow(QMainWindow):
 
     def _model_source_row(
         self, layout: QVBoxLayout, source: Callable[[], ModelSource | None]
-    ) -> None:
-        """Download origin + storage folder under a model picker, refreshed on selection."""
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.setSpacing(8)
-        text = QLabel()
-        text.setObjectName("sourceLabel")
-        text.setWordWrap(True)
-        text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        lay.addWidget(text, 1)
-        button = QPushButton("打开目录")
-        button.setObjectName("ghostButton")
-        lay.addWidget(button, 0, Qt.AlignmentFlag.AlignTop)
+    ) -> ModelSourceRow:
+        row = ModelSourceRow(self._model_checks, self._open_model_folder)
         layout.addWidget(row)
-        current: list[ModelSource] = []
-
-        def refresh() -> None:
-            src = source()
-            row.setVisible(src is not None)
-            current[:] = [src] if src is not None else []
-            if src is not None:
-                text.setText(format_source(src))
-                text.setToolTip(source_tooltip(src))
-                button.setToolTip(str(src.path))
-
-        def open_folder() -> None:
-            if current:
-                self._open_model_folder(current[0].path)
-
-        button.clicked.connect(open_folder)
-        refresh()
-        self._source_updaters.append(refresh)
+        row.requested.connect(self._manage_model)
+        self._model_rows[row] = source
+        return row
 
     def _refresh_model_sources(self, *_args: object) -> None:
-        for refresh in self._source_updaters:
-            refresh()
+        pending = (
+            self._model_dir_draft() != self._config.model_dir
+            or self._cmb_model_mirror.currentData() != self._config.model_mirror
+        )
+        self._storage_pending.setVisible(pending)
+        for row, source in self._model_rows.items():
+            row.update_source(source(), storage_pending=pending)
+        self._sync_local_profiles()
 
     @staticmethod
-    def _asr_combo_source(combo: QComboBox) -> ModelSource | None:
-        return asr_source(str(combo.currentData() or ""))
+    def _asr_combo_source(combo: QComboBox, language: QComboBox) -> ModelSource | None:
+        lang = str(language.currentData() or "")
+        model = combo.model()
+        if (
+            lang
+            and isinstance(model, QStandardItemModel)
+            and combo.property("asr_language") != lang
+        ):
+            combo.setProperty("asr_language", lang)
+            for i in range(combo.count()):
+                item = model.item(i)
+                if item is None or item.data(Qt.ItemDataRole.UserRole + 1) is None:
+                    continue
+                title = str(item.data(Qt.ItemDataRole.UserRole + 1))
+                supported = supports_asr_language(str(combo.itemData(i)), lang)
+                item.setEnabled(supported)
+                item.setText(title if supported else f"{title}（不支持当前语言）")
+        automatic = asr_source(resolve_asr_model("auto", lang))
+        if automatic:
+            combo.setItemText(
+                combo.findData("auto"), f"自动 · {automatic.title} · {automatic.size_mb} MB"
+            )
+        return asr_source(resolve_asr_model(str(combo.currentData()), lang))
+
+    @staticmethod
+    def _select_saved_model(combo: QComboBox, model_id: str) -> None:
+        # Do not replace an unrecognised id with the first option on an unrelated save.
+        if combo.findData(model_id) < 0:
+            combo.addItem(f"未知模型 · {model_id}", model_id)
+            MainWindow._disable_combo_item(combo, model_id, "请重新选择")
+        combo.setCurrentIndex(combo.findData(model_id))
 
     def _on_browse_model_dir(self) -> None:
         from src.utils.resource_paths import model_resource_root
@@ -1047,29 +1082,6 @@ class MainWindow(QMainWindow):
             return self._config.model_dir
         return self._txt_model_dir.text().strip()
 
-    @staticmethod
-    def _check_model_dir(value: str) -> None:
-        """Reject a model folder that cannot be created or written before it is saved."""
-        if not value:
-            return
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            raise ValueError(f"模型目录请填写完整路径：{value}")
-        try:
-            path.mkdir(parents=True, exist_ok=True)
-            probe = path / ".soundferry-write-test"
-            probe.write_bytes(b"")
-            probe.unlink()
-        except OSError as exc:
-            raise ValueError(f"模型目录无法写入：{path}（{exc}）") from exc
-
-    def _apply_model_storage(self) -> None:
-        from src.utils.model_fetch import set_mirror_preference
-        from src.utils.resource_paths import set_model_dir
-
-        set_model_dir(self._config.model_dir)
-        set_mirror_preference(self._config.model_mirror)
-
     def _open_model_folder(self, path: Path) -> None:
         # Not downloaded yet: open the nearest existing parent so the user sees where it goes.
         target = path if path.is_dir() else path.parent
@@ -1083,14 +1095,18 @@ class MainWindow(QMainWindow):
         for task in tasks:
             previous = self._download_states.get(task.key)
             if previous != task.state:
+                for row in self._model_rows:
+                    row.invalidate()
                 if task.state == "running":
                     self._append_log(f"开始下载 {task.label}：{task.url or '准备中'} → {task.dest}")
                 elif task.state == "done":
                     self._append_log(f"下载完成：{task.label} → {task.dest}")
                 else:
                     self._append_log(format_task(task))
-                    show_toast(format_task(task), ms=4000)
+                    if not task.key.startswith("manual:"):
+                        show_toast(format_task(task), ms=4000)
                 self._download_states[task.key] = task.state
+                self._profiles.refresh()
         live = {task.key for task in tasks}
         for key in [k for k in self._download_states if k not in live]:
             del self._download_states[key]
@@ -1119,9 +1135,8 @@ class MainWindow(QMainWindow):
                 self._download_list.addWidget(widget)
                 self._download_rows[task.key] = (widget, label, bar)
             _widget, label, bar = self._download_rows[task.key]
-            source = f"\n来源：{task.url}" if task.url and task.state == "running" else ""
-            label.setText(format_task(task) + source)
-            label.setToolTip(f"存放：{task.dest}")
+            label.setText(format_task(task))
+            label.setToolTip(f"存放：{task.dest}\n来源：{task.url}")
             frac = task.fraction
             if task.state == "done":
                 bar.setRange(0, 1000)
@@ -1145,7 +1160,7 @@ class MainWindow(QMainWindow):
         self._download_status_active = True
         task = running[0]
         more = f" 等 {len(running)} 项" if len(running) > 1 else ""
-        self._status_label.setText(f"状态：下载 {format_task(task)}{more}")
+        self._status_label.setText(f"下载 {format_task(task)}{more}")
         self._progress.setVisible(True)
         frac = task.fraction
         if frac is None:
@@ -1161,8 +1176,8 @@ class MainWindow(QMainWindow):
         row.addWidget(label)
         row.addStretch(1)
         if usage_key:
-            pill = QLabel("未使用")
-            pill.setObjectName("usageOff")
+            pill = QLabel("已选")
+            pill.setObjectName("usageOn")
             row.addWidget(pill, 0, Qt.AlignmentFlag.AlignVCenter)
             self._usage_pills[usage_key] = pill
         layout.addLayout(row)
@@ -1234,23 +1249,21 @@ class MainWindow(QMainWindow):
 
     # ── 常规 ────────────────────────────────────────────────────────────
     def _build_settings_general(self, page: QVBoxLayout) -> None:
-        save_tip = QLabel(
-            "所有设置点右上角「保存」后生效，未保存时切换页面或关闭窗口会提醒。"
-            "浮层上的拖动、锁定、滚轮调整和字幕显隐开关是即时的。"
-        )
-        save_tip.setObjectName("fieldLabel")
-        save_tip.setWordWrap(True)
-        page.addWidget(save_tip)
-
-        layout = self._settings_card(
-            page,
-            "翻译引擎",
-            desc="选「本地」的组件在「本地模型」页设置模型；选「云端」的在「云端服务」页填写账号与音色。",
-        )
+        layout = self._settings_card(page, "翻译引擎")
+        self._chk_offline = QCheckBox("下次启动离线运行")
+        self._chk_offline.setToolTip("保存并重启后生效，不改变本次会话的联网状态")
+        self._chk_offline.toggled.connect(self._refresh_settings_usage)
+        self._network_note = QLabel("当前离线" if offline.enabled() else "当前允许联网")
+        self._network_note.setObjectName("fieldLabel")
+        network = QHBoxLayout()
+        network.addWidget(self._chk_offline)
+        network.addStretch(1)
+        network.addWidget(self._network_note)
+        layout.addLayout(network)
         self._cmb_translation_mode = QComboBox()
         self._prep_combo(self._cmb_translation_mode)
-        self._cmb_translation_mode.addItem("云端 · 火山同传（低延迟，按量计费）", "volc")
-        self._cmb_translation_mode.addItem("经济模式（识别 + 翻译 + 语音 自由组合）", "economy")
+        self._cmb_translation_mode.addItem("火山同传 · 云端计费", "volc")
+        self._cmb_translation_mode.addItem("经济模式 · 自选组件", "economy")
         self._cmb_translation_mode.setToolTip(
             "切换翻译引擎。若通道正在运行会先停止，无需重启应用。\n"
             "火山同传：一个云端服务完成识别、翻译与配音；\n"
@@ -1269,9 +1282,7 @@ class MainWindow(QMainWindow):
             self._cmb_asr_backend.addItem(
                 "本地 · Windows Live Captions（系统级，推荐）", "live_captions"
             )
-        self._cmb_asr_backend.addItem(
-            "本地 · 离线模型（SenseVoice / Zipformer / Whisper）", "local"
-        )
+        self._cmb_asr_backend.addItem("本地 · 离线模型", "local")
         self._cmb_asr_backend.addItem("云端 · 阿里云 Fun-ASR（DashScope）", "dashscope")
         self._cmb_asr_backend.addItem("云端 · Qwen3-ASR-Flash（DashScope）", "qwen_flash")
         self._cmb_asr_backend.addItem("云端 · 豆包极速识别（火山）", "doubao_flash")
@@ -1287,13 +1298,15 @@ class MainWindow(QMainWindow):
         self._cmb_mt_backend = QComboBox()
         self._prep_combo(self._cmb_mt_backend)
         self._cmb_mt_backend.addItem("本地 · NLLB（离线）", "nllb")
-        self._cmb_mt_backend.addItem("本地 · Hy-MT2 混元翻译（llama.cpp）", "hymt")
-        self._cmb_mt_backend.addItem("云端 · 大模型 LLM（OpenAI 兼容，推荐）", "llm")
+        self._cmb_mt_backend.addItem("本地 · Hy-MT 混元翻译（llama.cpp）", "hymt")
+        self._cmb_mt_backend.addItem("大模型 · OpenAI 兼容接口", "llm")
         self._cmb_mt_backend.addItem("云端 · MyMemory（免费）", "mymemory")
-        self._cmb_mt_backend.addItem("自动（NLLB → Argos → MyMemory）", "auto")
+        self._cmb_mt_backend.addItem("自动 · 可联网（NLLB → Argos → MyMemory）", "auto")
         self._cmb_mt_backend.setToolTip(
+            "本地翻译失败不会向在线服务发送文本；自动模式可能将文本发送至 MyMemory。\n"
+            "仅限翻译环节，语音识别、合成和打字翻译另计。\n"
             "LLM：DeepSeek / 通义 / Ollama / LM Studio 等，带上下文与术语表，失败回退 NLLB；\n"
-            "Hy-MT2：腾讯混元翻译 GGUF，型号（1.8B / 7B）在「本地模型」页选，需 pip install llama-cpp-python。\n"
+            "Hy-MT：腾讯混元翻译 GGUF，型号（1.8B / 7B）在「本地模型」页选，需 pip install llama-cpp-python。\n"
             "保存后重新开启通道生效。"
         )
         if not _module_available("llama_cpp"):
@@ -1329,13 +1342,13 @@ class MainWindow(QMainWindow):
         self._lbl_engine_hint = QLabel()
         self._lbl_engine_hint.setObjectName("fieldLabel")
         self._lbl_engine_hint.setWordWrap(True)
-        eco.addWidget(self._lbl_engine_hint)
         layout.addWidget(self._economy_rows)
+        layout.addWidget(self._lbl_engine_hint)
 
-        layout = self._settings_card(page, "字幕外观", desc="保存后生效")
+        layout = self._settings_card(page, "字幕外观")
         self._spn_font = QSpinBox()
         self._spn_font.setRange(12, 72)
-        self._spn_font.setToolTip("默认窗口大小下的字号；拖大字幕窗口时文字按比例放大")
+        self._spn_font.setToolTip("调整字幕区域不会改变字号")
         self._spn_opacity = QSpinBox()
         self._spn_opacity.setRange(0, 100)
         self._spn_opacity.setSingleStep(5)
@@ -1370,9 +1383,7 @@ class MainWindow(QMainWindow):
         self._cmb_subtitle_font.currentIndexChanged.connect(self._on_look_changed)
         self._chk_subtitle_follow_theme = QCheckBox("跟随主题")
         self._chk_subtitle_follow_theme.setChecked(True)
-        self._chk_subtitle_follow_theme.setToolTip(
-            "字幕浮层使用当前主题的配色；关闭后使用右侧自定义的文字/底板颜色"
-        )
+        self._chk_subtitle_follow_theme.setToolTip("关闭后可自定义文字和底板颜色")
         self._chk_subtitle_follow_theme.toggled.connect(self._on_subtitle_follow_toggled)
         style_row = QHBoxLayout()
         style_row.addWidget(self._chk_subtitle_follow_theme)
@@ -1382,17 +1393,12 @@ class MainWindow(QMainWindow):
         layout.addLayout(style_row)
         self._refresh_color_buttons()
         self._chk_show_original = QCheckBox("浮层显示原文")
-        self._chk_show_original.setChecked(True)
         self._chk_subtitle_merged = QCheckBox("麦克风和游戏合并为一个浮层")
         self._chk_subtitle_merged.setChecked(True)
-        self._chk_subtitle_merged.setToolTip(
-            "合并后每句字幕前标出「我」/「对方」；取消则分成两个浮层"
-        )
-        self._chk_subtitle_auto_hide = QCheckBox("锁定后无人说话时自动隐藏")
+        self._chk_subtitle_merged.setToolTip("两路同时显示时标出「我」和「对方」")
+        self._chk_subtitle_auto_hide = QCheckBox("无新字幕时自动隐藏")
         self._chk_subtitle_auto_hide.setChecked(True)
-        self._chk_subtitle_auto_hide.setToolTip(
-            "浮层锁定（点击穿透）时，约 10 秒没有新字幕就淡出，有人说话立即出现"
-        )
+        self._chk_subtitle_auto_hide.setToolTip("约 10 秒后淡出")
         overlay_row = QHBoxLayout()
         overlay_row.addWidget(self._chk_show_original)
         overlay_row.addWidget(self._chk_subtitle_merged)
@@ -1400,7 +1406,7 @@ class MainWindow(QMainWindow):
         overlay_row.addStretch(1)
         layout.addLayout(overlay_row)
 
-        layout = self._settings_card(page, "声音处理", desc="更改后需重新开启通道")
+        layout = self._settings_card(page, "声音处理", desc="重新开启通道后生效")
         self._cmb_quality = QComboBox()
         self._prep_combo(self._cmb_quality)
         self._cmb_quality.addItem("质量优先", "quality")
@@ -1415,8 +1421,57 @@ class MainWindow(QMainWindow):
             "低延迟：更短挂起"
         )
         self._cmb_quality.currentIndexChanged.connect(self._on_quality_preset_changed)
-        self._form_row(layout, "质量档位", self._cmb_quality)
+        self._form_row(layout, "送流策略", self._cmb_quality)
 
+        is_windows = sys.platform.startswith("win")
+        self._cmb_original_audio = QComboBox()
+        self._prep_combo(self._cmb_original_audio)
+        self._cmb_original_audio.addItem("压低其他应用", "duck")
+        self._cmb_original_audio.addItem("静音其他应用", "mute")
+        self._cmb_original_audio.addItem("不处理（混听）", "mix")
+        self._spn_duck_gain = QDoubleSpinBox()
+        self._spn_duck_gain.setRange(0.0, 1.0)
+        self._spn_duck_gain.setSingleStep(0.05)
+        self._spn_duck_gain.setDecimals(2)
+        self._spn_duck_gain.setPrefix("音量 ")
+        self._spn_duck_gain.setToolTip("压低模式下其他应用的音量（0 = 近乎静音，1 = 不压）")
+        mixer = "Windows 音量合成器" if is_windows else "PulseAudio / PipeWire（pactl）"
+        self._cmb_original_audio.setToolTip(
+            f"播放译文语音时，按应用压低或静音其他声音（{mixer}），播完自动恢复。\n"
+            "需开启麦克风/游戏「语音输出」才生效。"
+        )
+        if not is_windows and shutil.which("pactl") is None:
+            self._cmb_original_audio.setToolTip("未找到 pactl，Linux 上的原文闪避不可用")
+            self._cmb_original_audio.setEnabled(False)
+            self._spn_duck_gain.setEnabled(False)
+        self._form_row(layout, "原文闪避", self._cmb_original_audio, self._spn_duck_gain)
+        self._cmb_original_audio.currentIndexChanged.connect(self._sync_duck_gain)
+
+        self._cmb_capture_backend = QComboBox()
+        self._prep_combo(self._cmb_capture_backend)
+        if is_windows:
+            self._cmb_capture_backend.addItem("自动（WASAPI Loopback）", "auto")
+            self._cmb_capture_backend.addItem("WASAPI Loopback", "loopback")
+            self._cmb_capture_backend.setToolTip(
+                "捕获扬声器/耳机的全部声音。为避免译文回灌，\n"
+                "请把 TTS/音乐输出到 CABLE Input 或另一设备。"
+            )
+        else:
+            self._cmb_capture_backend.addItem("自动（PulseAudio / PipeWire monitor）", "auto")
+            self._cmb_capture_backend.addItem("系统 monitor", "loopback")
+            self._cmb_capture_backend.setToolTip(
+                "捕获输出设备的 monitor 源。为避免译文回灌，请把 TTS/音乐输出到虚拟声卡。"
+            )
+        self._cmb_capture_backend.addItem(
+            "指定应用（进程树）" if is_windows else "指定应用（PipeWire 播放流）", "application"
+        )
+        self._cmb_capture_backend.setToolTip(
+            "自动和设备模式捕获输出设备混音；指定应用只采集主界面所选来源，断开后不会切到混音。"
+        )
+        self._cmb_capture_backend.currentIndexChanged.connect(self._sync_application_mode)
+        self._form_row(layout, "游戏捕获", self._cmb_capture_backend)
+
+        layout = self._disclosure(layout, "audio", "高级声音设置")
         self._chk_vad = QCheckBox("麦克风 VAD")
         self._chk_vad.setChecked(True)
         self._chk_vad.setToolTip("仅作用于麦克风通道。静音/空噪不送识别，减少幻觉。")
@@ -1453,48 +1508,8 @@ class MainWindow(QMainWindow):
         row.addWidget(self._field_label("后端"))
         row.addWidget(self._cmb_vad_backend, 1)
 
-        is_windows = sys.platform.startswith("win")
-        self._cmb_original_audio = QComboBox()
-        self._prep_combo(self._cmb_original_audio)
-        self._cmb_original_audio.addItem("压低其他应用", "duck")
-        self._cmb_original_audio.addItem("静音其他应用", "mute")
-        self._cmb_original_audio.addItem("不处理（混听）", "mix")
-        self._spn_duck_gain = QDoubleSpinBox()
-        self._spn_duck_gain.setRange(0.0, 1.0)
-        self._spn_duck_gain.setSingleStep(0.05)
-        self._spn_duck_gain.setDecimals(2)
-        self._spn_duck_gain.setPrefix("音量 ")
-        self._spn_duck_gain.setToolTip("压低模式下其他应用的音量（0 = 近乎静音，1 = 不压）")
-        mixer = "Windows 音量合成器" if is_windows else "PulseAudio / PipeWire（pactl）"
-        self._cmb_original_audio.setToolTip(
-            f"播放译文语音时，按应用压低或静音其他声音（{mixer}），播完自动恢复。\n"
-            "需开启麦克风/游戏「语音输出」才生效。"
-        )
-        if not is_windows and shutil.which("pactl") is None:
-            self._cmb_original_audio.setToolTip("未找到 pactl，Linux 上的原文闪避不可用")
-            self._cmb_original_audio.setEnabled(False)
-            self._spn_duck_gain.setEnabled(False)
-        self._form_row(layout, "原文闪避", self._cmb_original_audio, self._spn_duck_gain)
-
-        self._cmb_capture_backend = QComboBox()
-        self._prep_combo(self._cmb_capture_backend)
-        if is_windows:
-            self._cmb_capture_backend.addItem("自动（WASAPI Loopback）", "auto")
-            self._cmb_capture_backend.addItem("WASAPI Loopback", "loopback")
-            self._cmb_capture_backend.setToolTip(
-                "捕获扬声器/耳机的全部声音。为避免译文回灌，\n"
-                "请把 TTS/音乐输出到 CABLE Input 或另一设备。"
-            )
-        else:
-            self._cmb_capture_backend.addItem("自动（PulseAudio / PipeWire monitor）", "auto")
-            self._cmb_capture_backend.addItem("系统 monitor", "loopback")
-            self._cmb_capture_backend.setToolTip(
-                "捕获输出设备的 monitor 源。为避免译文回灌，请把 TTS/音乐输出到虚拟声卡。"
-            )
-        self._form_row(layout, "游戏捕获", self._cmb_capture_backend)
-
         layout = self._settings_card(page, "记录与词表")
-        self._chk_transcript_logging = QCheckBox("保存翻译记录")
+        self._chk_transcript_logging = QCheckBox("将翻译记录保存在本机")
         self._chk_transcript_logging.setToolTip("关闭后不再将原文和译文写入本地文件")
         self._spn_transcript_retention = QSpinBox()
         self._spn_transcript_retention.setRange(1, 3650)
@@ -1509,15 +1524,10 @@ class MainWindow(QMainWindow):
         self._btn_corpus = QPushButton("热词/术语")
         self._btn_corpus.setObjectName("ghostButton")
         self._btn_corpus.clicked.connect(self._on_edit_corpus)
-        self._btn_vb_hint = QPushButton("检测虚拟声卡")
-        self._btn_vb_hint.setObjectName("ghostButton")
-        self._btn_vb_hint.setToolTip("一键检测 VB-Cable / 虚拟声卡链路")
-        self._btn_vb_hint.clicked.connect(self._on_device_guide)
         self._lbl_corpus = QLabel("热词 0 / 术语 0")
         self._lbl_corpus.setObjectName("fieldLabel")
         corpus_row = QHBoxLayout()
         corpus_row.addWidget(self._btn_corpus)
-        corpus_row.addWidget(self._btn_vb_hint)
         corpus_row.addWidget(self._lbl_corpus)
         corpus_row.addStretch(1)
         layout.addLayout(corpus_row)
@@ -1530,9 +1540,7 @@ class MainWindow(QMainWindow):
 
     # ── 云端服务 ─────────────────────────────────────────────────────────
     def _build_settings_cloud(self, page: QVBoxLayout) -> None:
-        tip = QLabel(
-            "以下服务需要联网，密钥只保存在系统钥匙串。右侧标签显示当前组合是否用到该服务。"
-        )
+        tip = QLabel("云端服务会联网，密钥保存在系统钥匙串。")
         tip.setObjectName("fieldLabel")
         tip.setWordWrap(True)
         page.addWidget(tip)
@@ -1541,10 +1549,8 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "火山引擎 · 豆包语音",
-            kind="cloud",
             usage_key="volc",
-            desc="用于：火山同传、豆包极速识别、豆包语音合成。新版控制台填 API Key 即可；"
-            "旧版填数字 AppID + Access Token。",
+            desc="新版使用 API Key，旧版使用 AppID 和 Access Token。",
         )
         self._txt_volc_key = self._secret_edit("API Key（或旧版 AppID）")
         layout.addWidget(self._txt_volc_key)
@@ -1581,15 +1587,13 @@ class MainWindow(QMainWindow):
         row.addStretch(1)
 
         self._sub_title(layout, "豆包语音合成（经济模式）", "doubao_tts")
-        doubao_tip = QLabel(
-            "小智同款音色「湾湾小何」等；需在火山控制台开通「语音合成大模型」并购买对应音色。"
-        )
+        doubao_tip = QLabel("需开通语音合成服务并购买对应音色。")
         doubao_tip.setObjectName("fieldLabel")
         doubao_tip.setWordWrap(True)
         layout.addWidget(doubao_tip)
         self._tts_voice_rows(layout, "doubao")
 
-        self._sub_title(layout, "资源包额度（可选）")
+        layout = self._disclosure(layout, "quota", "资源包额度")
         self._txt_volc_iam_ak = self._secret_edit("IAM AccessKey（与语音 API Key 不同）")
         self._txt_volc_iam_sk = self._secret_edit("IAM SecretKey")
         iam_row = QHBoxLayout()
@@ -1613,10 +1617,8 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "阿里云百炼 · DashScope",
-            kind="cloud",
             usage_key="dashscope",
-            desc="用于：Fun-ASR / Qwen3-ASR-Flash 识别、CosyVoice 语音合成。"
-            "也可设置环境变量 DASHSCOPE_API_KEY。",
+            desc="也可设置环境变量 DASHSCOPE_API_KEY。",
         )
         self._txt_dashscope_key = self._secret_edit("DashScope API Key")
         layout.addWidget(self._txt_dashscope_key)
@@ -1630,10 +1632,8 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "大模型翻译 · OpenAI 兼容",
-            kind="cloud",
             usage_key="llm",
-            desc="用于：翻译 = 大模型 LLM。DeepSeek / 通义 / 本机 Ollama / LM Studio 均可，"
-            "失败时自动回退 NLLB。",
+            desc="原文发送至指定接口，失败时回退到本地 NLLB。",
         )
         self._txt_llm_url = QLineEdit()
         self._txt_llm_url.setPlaceholderText(
@@ -1651,19 +1651,16 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "Edge TTS · 微软",
-            kind="cloud",
             usage_key="edge",
-            desc="免费、无需账号（需联网）。小智服务端默认语音；其他云端语音失败时也回退到这里。",
+            desc="联网合成，也用于部分语音服务的失败回退。",
         )
         self._tts_voice_rows(layout, "edge")
 
         layout = self._settings_card(
             page,
             "自建 / 第三方语音合成 · OpenAI 兼容",
-            kind="cloud",
             usage_key="openai_tts",
-            desc="对接 /v1/audio/speech：OpenAI、硅基流动 CosyVoice2、Kokoro-FastAPI，"
-            "或本机 GPT-SoVITS / FishSpeech / IndexTTS 的兼容服务（小智 OpenAITTS / CustomTTS 同类）。",
+            desc="译文发送至指定服务的 /v1/audio/speech 接口。",
         )
         self._txt_openai_tts_url = QLineEdit()
         self._txt_openai_tts_url.setPlaceholderText(
@@ -1686,18 +1683,36 @@ class MainWindow(QMainWindow):
         from src.engines.pipeline.model_catalog import (
             ASR_OPTIONS,
             NLLB_OPTIONS,
-            format_kokoro_info,
-            format_option_label,
+            format_ram_label,
         )
         from src.utils.resource_paths import default_model_resource_root
 
+        card = self._card()
+        picker_layout = QVBoxLayout(card)
+        picker_layout.setContentsMargins(16, 14, 16, 14)
+        picker_layout.setSpacing(12)
+        self._profiles = ProfilePicker(self._model_checks)
+        self._profiles.selected.connect(self._apply_local_profile)
+        picker_layout.addWidget(self._profiles)
+        self._model_actions = ModelActions()
+        picker_layout.addWidget(self._model_actions)
+        self._model_actions.prepare.connect(self._download_selection)
+        self._model_actions.changed.connect(self._model_files_changed)
+        self._model_actions.warm.clicked.connect(self._preload_local)
+        self._model_actions.release.clicked.connect(self._release_local)
+        page.addWidget(card)
+        self._download_card = self._card()
+        page.addWidget(self._download_card)
+        page = self._disclosure(page, "model_details", "高级设置 · 型号、存储与推理设备")
         layout = self._settings_card(
             page,
             "模型存储与下载",
-            kind="local",
-            desc="本地模型离线运行，首次使用时自动下载。每个文件都按固定的 SHA-256 校验，"
-            "某个下载源连不上或内容不符时自动换下一个。"
-            "识别和翻译模型更改后点「保存」生效（运行中会停止通道）。",
+            desc=(
+                "当前离线，缺少模型时不会下载。"
+                if offline.enabled()
+                else "首次使用可能联网下载模型。"
+            )
+            + "保存模型更改会停止运行中的通道。",
         )
         self._txt_model_dir = QLineEdit()
         self._txt_model_dir.setPlaceholderText(f"默认：{default_model_resource_root()}")
@@ -1724,88 +1739,109 @@ class MainWindow(QMainWindow):
             "NLLB 翻译和英文 Zipformer 没有国内源，只能从 Hugging Face 下载。"
         )
         self._form_row(layout, "下载源", self._cmb_model_mirror)
+        self._txt_model_dir.textChanged.connect(self._refresh_model_sources)
+        self._cmb_model_mirror.currentIndexChanged.connect(self._refresh_model_sources)
+        self._storage_pending = self._field_label("保存后更新模型目录和下载源")
+        layout.addWidget(self._storage_pending)
 
-        self._download_card = self._card()
         self._download_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         dl_layout = QVBoxLayout(self._download_card)
         dl_layout.setContentsMargins(16, 14, 16, 14)
         dl_layout.setSpacing(8)
-        dl_title = QLabel("正在下载")
+        dl_title = QLabel("模型下载")
         dl_title.setObjectName("sectionTitle")
         dl_layout.addWidget(dl_title)
         self._download_list = QVBoxLayout()
         self._download_list.setSpacing(8)
         dl_layout.addLayout(self._download_list)
         self._download_card.setVisible(False)
-        page.addWidget(self._download_card)
 
         layout = self._settings_card(
             page,
             "语音识别模型",
-            kind="local",
             usage_key="local_asr",
-            desc="用于：语音识别 = 离线模型。两个通道选同一模型时共用一份内存。",
         )
         self._asr_model_combos: dict[str, QComboBox] = {}
-        for field, label_text, tip_text in (
-            (
-                "economy_asr_mic_model",
-                "麦克风",
-                "我说话用的模型。近场单人说中文推荐 SenseVoice（小智服务端同款）。",
-            ),
-            (
-                "economy_asr_game_model",
-                "游戏/视频",
-                "游戏/视频声音用的模型。英文对白混 BGM 推荐「智能路由」或 Whisper。",
-            ),
+        qwen_problem = _qwen_dependency_problem()
+        self._asr_rows: dict[str, ModelSourceRow] = {}
+        self._asr_labels: dict[str, QLabel] = {}
+        for field, label_text, language in (
+            ("economy_asr_game_model", "游戏/视频", self._cmb_game_source),
+            ("economy_asr_mic_model", "麦克风", self._cmb_mic_source),
         ):
             combo = QComboBox()
             self._prep_combo(combo)
+            combo.addItem("自动", "auto")
             for opt in ASR_OPTIONS:
-                if opt.id != "windows-live-captions":
-                    combo.addItem(format_option_label(opt), opt.id)
-            if not _module_available("torch"):
+                source = asr_source(opt.id)
+                if source is None:
+                    continue
+                title = f"{opt.title} · {source.size_mb} MB"
+                combo.addItem(title, opt.id)
+                if opt.id not in QWEN_ASR_MODELS:
+                    combo.setItemData(combo.count() - 1, title, Qt.ItemDataRole.UserRole + 1)
+                combo.setItemData(
+                    combo.count() - 1,
+                    f"预估内存 {format_ram_label(opt.ram_mb)} · {opt.note}"
+                    if opt.ram_mb
+                    else opt.note,
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+            if qwen_problem:
                 for qwen_id in QWEN_ASR_MODELS:
-                    self._disable_combo_item(combo, qwen_id, _missing_runtime("PyTorch"))
-            combo.setToolTip(tip_text)
-            self._form_row(layout, label_text, combo)
-            self._model_source_row(layout, functools.partial(self._asr_combo_source, combo))
+                    self._disable_combo_item(combo, qwen_id, qwen_problem)
+            caption = self._field_label(label_text)
+            caption.setMinimumWidth(76)
+            self._asr_labels[field] = caption
+            picker = QHBoxLayout()
+            picker.addWidget(caption)
+            picker.addWidget(combo, 1)
+            layout.addLayout(picker)
+            self._asr_rows[field] = self._model_source_row(
+                layout, functools.partial(self._asr_combo_source, combo, language)
+            )
             combo.currentIndexChanged.connect(self._refresh_model_sources)
             self._asr_model_combos[field] = combo
         self._cmb_mic_asr_model = self._asr_model_combos["economy_asr_mic_model"]
         self._cmb_game_asr_model = self._asr_model_combos["economy_asr_game_model"]
-        self._field_hint(layout, "语音活动检测（所有本地识别共用）")
-        self._model_source_row(layout, silero_source)
+        vad = self._disclosure(layout, "vad_model", "语音活动检测 · Silero VAD")
+        self._model_source_row(vad, silero_source)
 
         layout = self._settings_card(
             page,
-            "翻译模型",
-            kind="local",
+            "NLLB 翻译",
             usage_key="local_mt",
-            desc="用于：翻译 = NLLB / 自动，以及大模型翻译失败时的回退；"
-            "翻译 = Hy-MT2 时使用下方所选型号，首次使用时下载。",
         )
         self._cmb_nllb_model = QComboBox()
         self._prep_combo(self._cmb_nllb_model)
         for opt in NLLB_OPTIONS:
-            self._cmb_nllb_model.addItem(format_option_label(opt), opt.id)
-        self._cmb_nllb_model.setToolTip("本地 NLLB CTranslate2 模型，缓存至 resource/nllb/")
-        self._form_row(layout, "NLLB", self._cmb_nllb_model)
-        self._model_source_row(
+            source = nllb_source(opt.id)
+            if source:
+                self._cmb_nllb_model.addItem(f"{opt.title} · {source.size_mb} MB", opt.id)
+                self._cmb_nllb_model.setItemData(
+                    self._cmb_nllb_model.count() - 1,
+                    f"预估内存 {format_ram_label(opt.ram_mb)} · {opt.note}"
+                    if opt.ram_mb
+                    else opt.note,
+                    Qt.ItemDataRole.ToolTipRole,
+                )
+        self._form_row(layout, "模型", self._cmb_nllb_model)
+        self._nllb_row = self._model_source_row(
             layout, lambda: nllb_source(str(self._cmb_nllb_model.currentData() or ""))
         )
         self._cmb_nllb_model.currentIndexChanged.connect(self._refresh_model_sources)
+        layout = self._settings_card(page, "Hy-MT 翻译", usage_key="hymt")
         self._cmb_hymt_model = QComboBox()
         self._prep_combo(self._cmb_hymt_model)
         for hy in HYMT_MODELS:
-            self._cmb_hymt_model.addItem(f"{hy.label} · {hy.size_mb / 1024:.1f} GB", hy.id)
+            self._cmb_hymt_model.addItem(f"{hy.label} · {hy.size_mb} MB", hy.id)
             self._cmb_hymt_model.setItemData(
                 self._cmb_hymt_model.count() - 1, hy.note, Qt.ItemDataRole.ToolTipRole
             )
         self._cmb_hymt_model.setToolTip(
-            "翻译选 Hy-MT2 时使用；需 pip install llama-cpp-python，首次使用时下载"
+            "翻译选 Hy-MT 时使用；需 pip install llama-cpp-python，首次使用时下载"
         )
-        self._form_row(layout, "Hy-MT2", self._cmb_hymt_model)
+        self._form_row(layout, "模型", self._cmb_hymt_model)
         self._model_source_row(
             layout, lambda: hymt_source(str(self._cmb_hymt_model.currentData() or ""))
         )
@@ -1814,10 +1850,7 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "Kokoro 语音合成",
-            kind="local",
             usage_key="kokoro",
-            desc=format_kokoro_info()
-            + "。中文音色需 v1.1-zh 模型（自动下载），未就绪时用 v1.0 的晓晓。",
         )
         self._tts_voice_rows(layout, "kokoro")
         self._model_source_row(layout, kokoro_source)
@@ -1825,10 +1858,7 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "MeloTTS 语音合成",
-            kind="local",
             usage_key="melo",
-            desc="sherpa-onnx VITS 单音色模型，首次使用下载约 170MB；"
-            "中英夹杂的句子读得更顺，适合游戏术语多的场景。",
         )
         melo_preview = QPushButton("试听")
         melo_preview.setObjectName("ghostButton")
@@ -1844,9 +1874,7 @@ class MainWindow(QMainWindow):
         layout = self._settings_card(
             page,
             "推理设备",
-            kind="local",
             usage_key="device",
-            desc="本地识别 / 翻译 / 语音模型使用的设备。",
         )
         self._cmb_device_pref = QComboBox()
         self._prep_combo(self._cmb_device_pref)
@@ -1879,13 +1907,295 @@ class MainWindow(QMainWindow):
         self._cmb_mt_device = self._task_device_combos["mt"]
         self._cmb_tts_device = self._task_device_combos["tts"]
         layout.addLayout(task_row)
+        self._profile_llama = _module_available("llama_cpp")
+        self._profile_qwen = not qwen_problem
+        self._profile_ram: float | None = None
+        with contextlib.suppress(ImportError, OSError):
+            import psutil
+
+            self._profile_ram = float(psutil.virtual_memory().total) / (1024**3)
+        self._profile_missing = frozenset(
+            name
+            for name in ("sherpa_onnx", "ctranslate2", "transformers", "sentencepiece")
+            if not _module_available(name)
+        )
+        self._profile_fields = {
+            "translation_mode": self._cmb_translation_mode,
+            "economy_asr_backend": self._cmb_asr_backend,
+            "economy_mt_backend": self._cmb_mt_backend,
+            "economy_hymt_model": self._cmb_hymt_model,
+            "economy_nllb_model": self._cmb_nllb_model,
+            **self._asr_model_combos,
+        }
+        for editor in (self._cmb_device_pref, self._cmb_asr_device, self._cmb_mt_device):
+            editor.currentIndexChanged.connect(self._sync_local_profiles)
+
+    def _sync_local_profiles(self, *_args: object) -> None:
+        if not hasattr(self, "_profile_fields"):
+            return
+        game = self._chk_enable_game.isChecked()
+        mic = self._chk_enable_mic.isChecked() and self._cmb_mic_mode.currentData() != "direct"
+        device = self._cmb_device_pref.currentData()
+        needs_gpu = any(
+            (combo.currentData() or device) == "cuda"
+            for combo in (self._cmb_asr_device, self._cmb_mt_device)
+        )
+        ctx = ProfileContext(
+            game=str(self._cmb_game_source.currentData()) if game else None,
+            mic=str(self._cmb_mic_source.currentData()) if mic else None,
+            offline=offline.enabled() or self._chk_offline.isChecked(),
+            llama=self._profile_llama,
+            qwen=self._profile_qwen,
+            ram_gib=self._profile_ram,
+            device_problem="未检测到 GPU"
+            if needs_gpu and self._cmb_device_pref.findData("cuda") < 0
+            else "",
+            missing_modules=self._profile_missing,
+        )
+        draft = {name: str(combo.currentData()) for name, combo in self._profile_fields.items()}
+        storage_pending = (
+            self._model_dir_draft() != self._config.model_dir
+            or self._cmb_model_mirror.currentData() != self._config.model_mirror
+        )
+        self._profiles.sync(ctx, draft, self._model_dir_draft() != self._config.model_dir)
+        selection = (
+            ctx,
+            tuple(draft.items()),
+            self._model_dir_draft(),
+            self._cmb_model_mirror.currentData(),
+        )
+        if selection != getattr(self, "_last_model_selection", None):
+            self._last_model_selection = selection
+            self._warming_local = False
+            self._model_actions.reset_selection()
+        self._model_actions.selectable = (
+            draft["translation_mode"] == "economy"
+            and draft["economy_asr_backend"] == "local"
+            and draft["economy_mt_backend"] in ("nllb", "hymt")
+            and (game or mic)
+        )
+        if not self._model_actions.busy:
+            self._model_actions.download.setEnabled(
+                not storage_pending
+                and not offline.enabled()
+                and (self._model_actions.selectable or bool(self._model_actions.retry))
+            )
+        self._model_actions.warm.setEnabled(
+            self._model_actions.selectable and not self._model_actions.busy
+        )
+        for row in self._model_rows:
+            if row.fetch:
+                row.fetch.setEnabled(not offline.enabled())
+
+    def _model_files_changed(self) -> None:
+        for row in self._model_rows:
+            row.invalidate()
+        self._profiles.refresh()
+        self._sync_local_profiles()
+
+    def _model_operation_allowed(self) -> bool:
+        if (
+            self._model_actions.busy
+            or self._channel_busy
+            or self._pipeline_running()
+            or self._phrase_translator.busy
+            or (self._pipeline and self._pipeline.loading_models)
+            or any(task.state == "running" for task in download_progress.snapshot())
+        ):
+            show_toast("请等待通道停止或模型任务完成")
+            return False
+        if (
+            self._model_dir_draft() != self._config.model_dir
+            or self._cmb_model_mirror.currentData() != self._config.model_mirror
+        ):
+            show_toast("请先保存模型目录和下载源")
+            return False
+        return True
+
+    def _download_selection(self) -> None:
+        if not self._model_operation_allowed() or offline.enabled():
+            return
+        try:
+            sources = self._model_actions.retry or selected_sources(self._collect_config_from_ui())
+        except ValueError as exc:
+            show_toast(str(exc))
+            return
+        self._warming_local = False
+        self._model_actions.start(sources)
+
+    def _manage_model(self, source: ModelSource | None, delete: bool) -> None:
+        if source is None or not source.manifest or not self._model_operation_allowed():
+            return
+        if not delete:
+            self._warming_local = False
+            self._model_actions.start((source,))
+            return
+        if (
+            QMessageBox.question(
+                self,
+                "删除模型文件",
+                f"删除 {source.title} 的本地文件和下载断点？\n{source.path}\n使用此型号的通道将需要重新下载。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
+            return
+        if not self._model_operation_allowed() or not any(
+            row.source == source for row in self._model_rows
+        ):
+            return
+        pipeline = self._pipeline
+
+        def work() -> Callable[[], None]:
+            if pipeline and pipeline.local_engine and not pipeline.release_idle_engine():
+                return functools.partial(show_toast, "模型使用中")
+            try:
+                count = remove_model(source)
+                result = "已删除模型文件" if count else "没有可删除的文件"
+            except (OSError, RuntimeError, ValueError) as exc:
+                result = f"删除失败：{exc}"
+
+            def finish() -> None:
+                self._model_actions.reset_selection()
+                self._model_files_changed()
+                show_toast(result)
+
+            return finish
+
+        self._channel_ops.run(("mic", "game"), work)
+
+    def _preload_local(self) -> None:
+        if not self._model_operation_allowed():
+            return
+        if self._is_dirty():
+            show_toast("请先保存更改再预加载")
+            return
+        cfg = self._config.model_copy(deep=True)
+        try:
+            selected_sources(cfg)
+        except ValueError as exc:
+            show_toast(str(exc))
+            return
+        pipeline = self._ensure_pipeline()
+        self._model_idle_since = None
+        selection = self._last_model_selection
+        self._model_actions.status.setText("正在校验…")
+
+        def work() -> Callable[[], None]:
+            try:
+                pipeline.preload_local(cfg)
+            except Exception as exc:
+                error = str(exc)
+            else:
+                error = ""
+
+            def finish() -> None:
+                if selection != self._last_model_selection:
+                    return
+                if error:
+                    self._model_actions.status.setText(error)
+                    return
+                self._warming_local = True
+                self._poll_local_runtime()
+
+            return finish
+
+        self._channel_ops.run(("mic", "game"), work)
+
+    def _release_local(self) -> None:
+        pipeline = self._pipeline
+        if (
+            self._channel_busy
+            or not pipeline
+            or pipeline.active_channels()
+            or pipeline.loading_models
+        ):
+            return
+        self._model_idle_since = None
+
+        def work() -> Callable[[], None]:
+            released = pipeline.release_idle_engine()
+
+            def finish() -> None:
+                if released:
+                    self._warming_local = False
+                    self._model_actions.status.clear()
+                self._poll_local_runtime()
+
+            return finish
+
+        self._channel_ops.run(("mic", "game"), work)
+
+    def _poll_local_runtime(self) -> None:
+        actions = self._model_actions
+        pipeline = self._pipeline
+        resident = bool(getattr(pipeline, "local_engine", False))
+        idle = (
+            resident
+            and pipeline is not None
+            and not (self._channel_busy or pipeline.active_channels() or pipeline.loading_models)
+        )
+        actions.release.setVisible(bool(idle) and not actions.busy)
+        actions.warm.setEnabled(
+            not (
+                not actions.selectable
+                or self._channel_busy
+                or actions.busy
+                or self._pipeline_running()
+                or self._warming_local
+            )
+        )
+        if self._warming_local and not self._channel_busy:
+            if not resident or not pipeline:
+                self._warming_local = False
+                actions.status.clear()
+            elif pipeline.loading_models:
+                actions.status.setText("预加载中…")
+            else:
+                self._warming_local = False
+                actions.status.setText(
+                    "已预加载" if pipeline.preloaded else "预加载失败，请查看运行详情"
+                )
+        if actions.isVisible():
+            summary = pipeline.inference_summary() if pipeline and resident else ""
+            if summary and self._is_dirty():
+                summary = "运行中配置 · " + summary
+            actions.stats.setText(summary)
+            actions.stats.setVisible(bool(summary))
+        if not idle or actions.busy:
+            self._model_idle_since = None
+        elif self._model_idle_since is None:
+            self._model_idle_since = time.monotonic()
+        elif time.monotonic() - self._model_idle_since >= 300:
+            self._release_local()
+
+    def _apply_local_profile(self, profile: LocalProfile) -> None:
+        editors = [(self._profile_fields[key], value) for key, value in profile.fields.items()]
+        for combo, value in editors:
+            index = combo.findData(value)
+            model = combo.model()
+            if (
+                index < 0
+                or model is None
+                or not (model.flags(model.index(index, 0)) & Qt.ItemFlag.ItemIsEnabled)
+            ):
+                self._sync_local_profiles()
+                return
+        with contextlib.ExitStack() as stack:
+            for combo, value in editors:
+                stack.enter_context(QSignalBlocker(combo))
+                self._select_combo_data(combo, value)
+        self._refresh_settings_usage()
+        self._refresh_model_sources()
+        self._update_save_button()
 
     # ── 助手 ────────────────────────────────────────────────────────────
     def _build_settings_assistant(self, page: QVBoxLayout) -> None:
         layout = self._settings_card(
             page,
             "Dota 助手（语音教练）",
-            desc="用法：先开麦克风通道 → Ctrl+Alt+K 待命 → 说话等定稿 → 自动发送；再按一次取消。",
+            desc="待命后，下一句麦克风原文将自动发送至下方地址。再次按快捷键可取消。",
         )
         self._chk_dota_coach = QCheckBox("启用")
         self._chk_dota_coach.setChecked(True)
@@ -1920,7 +2230,18 @@ class MainWindow(QMainWindow):
         tts = self._cmb_tts_backend.currentData() or ""
         local_asr = eco and asr == "local"
         local_mt = eco and mt in ("nllb", "auto", "llm")
-        local_tts = eco and tts in ("kokoro", "melo", "auto")
+        mic = self._chk_enable_mic.isChecked() and self._cmb_mic_mode.currentData() != "direct"
+        game = self._chk_enable_game.isChecked()
+        voice = (mic and self._chk_play_mic.isChecked()) or (
+            game and self._chk_play_game.isChecked()
+        )
+        local_tts = eco and voice and tts in ("kokoro", "melo", "auto")
+        for field, label in getattr(self, "_asr_labels", {}).items():
+            is_mic = field == "economy_asr_mic_model"
+            active = mic if is_mic else game
+            title = "麦克风" if is_mic else "游戏/视频"
+            label.setText(title if active else f"{title} · 停用")
+            self._asr_rows[field].set_active(active)
         usage = {
             "volc": volc or (eco and (asr == "doubao_flash" or tts == "doubao")),
             "volc_ast": volc,
@@ -1931,31 +2252,41 @@ class MainWindow(QMainWindow):
             "edge": eco and tts == "edge",
             "openai_tts": eco and tts == "openai",
             "local_asr": local_asr,
-            "local_mt": local_mt or (eco and mt == "hymt"),
-            "kokoro": eco and tts in ("kokoro", "auto"),
-            "melo": eco and tts == "melo",
+            "local_mt": local_mt,
+            "hymt": eco and mt == "hymt",
+            "kokoro": local_tts and tts in ("kokoro", "auto"),
+            "melo": local_tts and tts == "melo",
             "device": local_asr or local_mt or local_tts or (eco and mt == "hymt"),
         }
         for key, pill in self._usage_pills.items():
-            on = usage.get(key, False)
-            name = "usageOn" if on else "usageOff"
-            pill.setText("● 使用中" if on else "未使用")
-            if pill.objectName() != name:
-                pill.setObjectName(name)
-                style = pill.style()
-                if style is not None:
-                    style.unpolish(pill)
-                    style.polish(pill)
+            pill.setVisible(usage.get(key, False))
+        # Respect manual disclosure until the relevant engine selection changes.
+        for key, button in self._sections.items():
+            if key in usage and button.property("selected") != usage[key]:
+                button.setProperty("selected", usage[key])
+                button.setChecked(usage[key])
 
+        self._sync_local_profiles()
         self._economy_rows.setVisible(eco)
-        info = tts_engine(tts)
-        asr_where = "本地模型" if asr in ("local", "live_captions") else "云端服务"
-        mt_where = "本地模型" if mt in ("nllb", "hymt", "auto") else "云端服务"
-        tts_where = {"local": "本地模型", "cloud": "云端服务", "auto": "本地模型"}[info.kind]
-        self._lbl_engine_hint.setText(
-            f"识别 → 「{asr_where}」页　翻译 → 「{mt_where}」页　语音 → 「{tts_where}」页"
-            f"（{info.needs}）"
-        )
+        notes = []
+        if self._chk_offline.isChecked():
+            notes.append("离线需本地识别和 NLLB，朗读需 Kokoro 或 MeloTTS。请提前准备模型。")
+        elif offline.enabled():
+            notes.append("保存并重启后才可联网。")
+        if not offline.enabled():
+            if volc:
+                notes.append("音频发送至火山引擎，按量计费。")
+            else:
+                if asr not in ("local", "live_captions"):
+                    notes.append("语音识别会上传音频。")
+                if mt == "auto":
+                    notes.append("自动翻译可能将原文发送至 MyMemory。")
+                elif mt in ("llm", "mymemory"):
+                    notes.append("原文发送至翻译服务。")
+                if tts_engine(tts).kind != "local":
+                    notes.append("朗读可能将译文发送至语音服务。")
+        self._lbl_engine_hint.setText("".join(notes))
+        self._lbl_engine_hint.setVisible(bool(notes))
 
     def _build_log_panel(self) -> QFrame:
         card = self._card()
@@ -1981,15 +2312,19 @@ class MainWindow(QMainWindow):
 
         metrics = QHBoxLayout()
         metrics.setSpacing(8)
-        self._metric_latency = self._metric_tile(metrics, "端到端延迟", "—", "metricValue")
+        self._metric_latency = self._metric_tile(metrics, "字幕翻译耗时", "—", "metricValue")
+        self._metric_latency.setToolTip("首个识别文本到译文定稿，不含录音、识别等待、合成和播放。")
         self._lbl_resource = self._metric_tile(metrics, "资源占用", "CPU 0%\nRAM 0.0GB")
         layout.addLayout(metrics)
 
-        self._side_status = QLabel("空闲")
-        self._side_status.setObjectName("fieldLabel")
-        self._side_status.setWordWrap(True)
-        layout.addWidget(self._side_status)
-
+        self._write_stats = QLabel()
+        self._write_stats.setWordWrap(True)
+        self._write_stats.setObjectName("fieldLabel")
+        self._write_stats.setToolTip(
+            "字幕从分句器收到首块音频计到引擎回调；首写从末块音频计到设备写入返回。均非实际上屏或出声时间。"
+        )
+        self._write_stats.hide()
+        layout.addWidget(self._write_stats)
         self._log_view = QTextEdit()
         # Long gaming sessions log continuously; keep memory and append cost bounded.
         log_doc = self._log_view.document()
@@ -2020,16 +2355,10 @@ class MainWindow(QMainWindow):
         return label
 
     def _set_latency(self, latency_ms: int | None) -> None:
-        if latency_ms is None:
-            self._latency_label.setText("延迟：—")
-            self._metric_latency.setText("—")
-            return
-        self._latency_label.setText(f"延迟：{latency_ms} ms")
-        self._metric_latency.setText(f"{latency_ms} ms")
+        self._metric_latency.setText("—" if latency_ms is None else f"{latency_ms} ms")
 
     def _on_clear_log(self) -> None:
         self._log_view.clear()
-        self._append_log("日志已清空")
 
     def _card(self) -> QFrame:
         frame = QFrame()
@@ -2062,13 +2391,14 @@ class MainWindow(QMainWindow):
         label.setObjectName("fieldLabel")
         return label
 
-    def _preview_box(self, placeholder: str) -> QFrame:
+    def _preview_box(self) -> QFrame:
         box = QFrame()
         box.setObjectName("previewBox")
-        box.setMinimumHeight(140)
+        box.hide()
         lay = QVBoxLayout(box)
         lay.setContentsMargins(10, 10, 10, 10)
-        label = QLabel(placeholder)
+        label = QLabel()
+        label.setTextFormat(Qt.TextFormat.PlainText)
         label.setObjectName("previewText")
         label.setWordWrap(True)
         label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
@@ -2078,7 +2408,9 @@ class MainWindow(QMainWindow):
 
     def _set_preview(self, box: QFrame, original: str, translated: str) -> None:
         label: QLabel = box._text_label  # type: ignore[attr-defined]
-        label.setText(f"{original}\n\n→ {translated}")
+        lines = [t for t in (original, translated) if t and t not in {"…", "正在翻译…"}]
+        label.setText("\n\n".join(lines))
+        box.setVisible(bool(lines))
 
     def _fill_lang_combo(self, combo: QComboBox) -> None:
         for label, code in _LANG_LABELS:
@@ -2106,9 +2438,7 @@ class MainWindow(QMainWindow):
     def _show_page(self, index: int) -> None:
         self._pages.setCurrentIndex(index)
         self._current_tab_index = index
-        title, subtitle = _PAGE_TITLES[index]
-        self._page_title.setText(title)
-        self._page_subtitle.setText(subtitle)
+        self._page_title.setText(_PAGE_TITLES[index])
         if index == _PAGE_TRANSCRIPTS:
             self._transcript_panel.set_log_dir(resolve_log_dir(self._config.log_dir))
         elif index == _PAGE_TYPED and not self._typed_languages_set:
@@ -2132,11 +2462,6 @@ class MainWindow(QMainWindow):
         ts = datetime.now().strftime("%H:%M:%S")
         self._log_view.append(f"[{ts}] {message}")
         self._log_view.moveCursor(QTextCursor.MoveOperation.End)
-        side = getattr(self, "_side_status", None)
-        if side is not None:
-            # Keep latest line visible above the scroll log
-            short = message if len(message) <= 80 else message[:77] + "…"
-            side.setText(short)
 
     @staticmethod
     def _is_preferred_virtual_output(name: str) -> bool:
@@ -2198,6 +2523,8 @@ class MainWindow(QMainWindow):
         self._cmb_input.setToolTip(role_hint("mic") + "\n" + vb_cable_setup_hint())
 
         # ---- 译文播放到 ----
+        self._cmb_monitor.clear()
+        self._cmb_monitor.addItem("译文耳返：关闭", None)
         self._cmb_output.clear()
         self._cmb_output.addItem(role_default_label("output"), None)
         seen_out: set[Any] = set()
@@ -2211,6 +2538,12 @@ class MainWindow(QMainWindow):
             seen_out.add(idx)
             name = str(dev["name"])
             out_names[str(idx)] = name
+            if (
+                idx is not None
+                and not is_vb_cable_input(name, idx)
+                and not is_virtual_or_loopback_input(name, idx)
+            ):
+                self._add_device_item(self._cmb_monitor, f"译文耳返：{name}", idx, name)
             label = format_device_label("output", name, idx)
             if self._is_preferred_virtual_output(name):
                 preferred_out.append((idx, label))
@@ -2222,17 +2555,6 @@ class MainWindow(QMainWindow):
             role_hint("output")
             + "\n队友听翻译：选 CABLE Input 或 Voicemeeter Input（需安装虚拟声卡）"
         )
-        # 首次未选输出：优先 CABLE / Voicemeeter Input
-        if self._config.output_device is None:
-            if preferred_out:
-                self._select_combo_data(self._cmb_output, preferred_out[0][0])
-            else:
-                vb = find_preferred_vb_output(
-                    [{"name": label, "index": idx} for idx, label in other_out]
-                )
-                if vb is not None:
-                    self._select_combo_data(self._cmb_output, vb)
-
         # ---- 游戏声音捕获：优先真实 loopback，虚拟线缆放最后（或高级才见） ----
         self._cmb_loopback.clear()
         self._cmb_loopback.addItem(role_default_label("loopback"), None)
@@ -2307,7 +2629,6 @@ class MainWindow(QMainWindow):
                 self._select_combo_data(self._cmb_loopback, auto_lb)
 
         self._device_cache_inputs: list[dict[str, Any]] = []
-        self._device_cache_outputs: list[dict[str, Any]] = []
         for dev in inputs:
             self._device_cache_inputs.append(
                 {"name": str(dev.get("name", "")), "index": dev.get("index")}
@@ -2315,13 +2636,6 @@ class MainWindow(QMainWindow):
         for dev in extra_capture:
             self._device_cache_inputs.append(
                 {"name": str(dev.get("name", "")), "index": dev.get("id")}
-            )
-        for idx, label in preferred_out + other_out:
-            self._device_cache_outputs.append({"name": label, "index": idx})
-        # also keep raw output names for detection
-        for dev in outputs:
-            self._device_cache_outputs.append(
-                {"name": str(dev.get("name", "")), "index": dev.get("index")}
             )
 
     # -------------------------------------------------------------- config
@@ -2364,12 +2678,51 @@ class MainWindow(QMainWindow):
             return ""
         return str(combo.currentData(self._DEVICE_NAME_ROLE) or "")
 
+    def _sync_application_mode(self) -> None:
+        selected = self._cmb_capture_backend.currentData() == "application"
+        self._cmb_loopback.setVisible(not selected)
+        self._application_row.setVisible(selected)
+
+    def _refresh_applications(self) -> None:
+        self._btn_app_refresh.setEnabled(False)
+        self._cmb_application.clear()
+        self._cmb_application.addItem("正在读取播放源…", None)
+
+        def scan() -> None:
+            message = "未找到播放源，请让应用播放声音后刷新"
+            try:
+                targets = list_applications()
+            except Exception as exc:
+                message = f"应用列表不可用：{exc}"
+                targets = []
+            if not self._closing:
+                self._channel_ops.finished.emit(
+                    functools.partial(self._show_applications, targets, message)
+                )
+
+        self._channel_ops.executor.submit(scan)
+
+    def _show_applications(self, targets: list[ApplicationTarget], message: str) -> None:
+        if self._closing:
+            return
+        self._btn_app_refresh.setEnabled(True)
+        self._cmb_application.clear()
+        self._cmb_application.addItem("请选择要翻译的应用" if targets else message, None)
+        if not targets:
+            self._append_log(message)
+        for target in targets:
+            self._cmb_application.addItem(target.label, target)
+
     def _missing_devices(self, channel: Literal["mic", "game"]) -> list[str]:
         combos = [self._cmb_input] if channel == "mic" else [self._cmb_loopback]
+        if channel == "game" and self._config.capture_backend == "application":
+            combos = []
         if (channel == "mic" and self._chk_play_mic.isChecked()) or (
             channel == "game" and self._chk_play_game.isChecked()
         ):
             combos.append(self._cmb_output)
+        if channel == "mic" and self._config.monitor_device is not None:
+            combos.append(self._cmb_monitor)
         return [
             self._combo_device_name(c) or str(c.currentData())
             for c in combos
@@ -2407,6 +2760,7 @@ class MainWindow(QMainWindow):
             self._select_lang(self._cmb_game_target, src)
         finally:
             self._syncing_langs = False
+        self._refresh_model_sources()
 
     def _sync_lang_pairs_from_game(self) -> None:
         """Game 源语言/字幕语言 ↔ Mic 译成/我说。"""
@@ -2420,6 +2774,7 @@ class MainWindow(QMainWindow):
             self._select_lang(self._cmb_mic_target, game_src)
         finally:
             self._syncing_langs = False
+        self._refresh_model_sources()
 
     def _sync_lang_pairs(self) -> None:
         self._sync_lang_pairs_from_mic()
@@ -2459,9 +2814,10 @@ class MainWindow(QMainWindow):
         else:
             self._chk_show_mic.setEnabled(mic_on or running_mic)
             self._chk_show_game.setEnabled(game_on or running_game)
-        # Channel buttons always clickable (start/stop that channel)
-        self._btn_mic.setEnabled(mic_on or running_mic)
-        self._btn_game.setEnabled(game_on or running_game)
+        self._btn_mic.setEnabled("mic" not in self._channel_busy and (mic_on or running_mic))
+        self._btn_game.setEnabled("game" not in self._channel_busy and (game_on or running_game))
+        self._chk_enable_mic.setEnabled(not running_mic and "mic" not in self._channel_busy)
+        self._chk_enable_game.setEnabled(not running_game and "game" not in self._channel_busy)
 
     def _on_show_mic_toggled(self, checked: bool) -> None:
         self._link_show_toggle(self._chk_show_game, checked)
@@ -2502,17 +2858,20 @@ class MainWindow(QMainWindow):
         if any(getattr(self._config, k) != v for k, v in shown.items()):
             self._config = self._config.model_copy(update=shown)
             self._persist_config()
-        if self._pipeline is None:
-            # Preview overlays only if already visible
-            if self._overlays:
+        if not self._pipeline_running():
+            if not any(shown.values()):
+                self._close_overlays()
+            elif any(o.isVisible() for o in self._overlay_windows()):
                 self._sync_overlays_visibility(preview=True)
             return
         self._sync_overlays_visibility(preview=False)
 
-    def _load_config_into_ui(self) -> None:
+    def _load_config_into_ui(self, *, refresh_devices: bool = True) -> None:
         cfg = self._config
         self._hotkeys_draft = None
         self._theme = cfg.theme_mode
+        self._chk_offline.setChecked(cfg.offline_on_start)
+        self._refresh_usage_chip(self._usage_tracker.state)
         self._btn_status_panel.setChecked(cfg.status_panel_visible)
         self._log_panel.setVisible(cfg.status_panel_visible)
 
@@ -2531,6 +2890,8 @@ class MainWindow(QMainWindow):
             box.setChecked(value)
             box.blockSignals(False)
         self._sync_show_toggles()
+        self._select_combo_data(self._cmb_mic_mode, cfg.mic_mode)
+        self._edt_mic_hold.set_combo(cfg.mic_hold_key)
         self._chk_play_mic.setChecked(cfg.play_mic_voice)
         self._chk_play_game.setChecked(cfg.play_game_voice)
         self._spn_font.setValue(cfg.subtitle_font_size)
@@ -2559,7 +2920,7 @@ class MainWindow(QMainWindow):
             self._cmb_asr_backend.blockSignals(False)
         for field, combo in self._asr_model_combos.items():
             combo.blockSignals(True)
-            self._select_combo_data(combo, getattr(cfg, field))
+            self._select_saved_model(combo, getattr(cfg, field))
             combo.blockSignals(False)
         if hasattr(self, "_cmb_device_pref"):
             self._cmb_device_pref.blockSignals(True)
@@ -2573,15 +2934,7 @@ class MainWindow(QMainWindow):
             self._select_combo_data(self._cmb_model_mirror, cfg.model_mirror)
         if hasattr(self, "_cmb_nllb_model"):
             self._cmb_nllb_model.blockSignals(True)
-            self._select_combo_data(
-                self._cmb_nllb_model,
-                getattr(
-                    cfg,
-                    "economy_nllb_model",
-                    "JustFrederik/nllb-200-distilled-600M-ct2-int8",
-                )
-                or "JustFrederik/nllb-200-distilled-600M-ct2-int8",
-            )
+            self._select_saved_model(self._cmb_nllb_model, cfg.economy_nllb_model)
             self._cmb_nllb_model.blockSignals(False)
         if hasattr(self, "_cmb_hymt_model"):
             self._cmb_hymt_model.blockSignals(True)
@@ -2630,6 +2983,7 @@ class MainWindow(QMainWindow):
             self._cmb_original_audio, getattr(cfg, "original_audio", "mix") or "mix"
         )
         self._spn_duck_gain.setValue(float(cfg.duck_gain))
+        self._sync_duck_gain()
         self._select_combo_data(
             self._cmb_capture_backend, getattr(cfg, "capture_backend", "auto") or "auto"
         )
@@ -2641,10 +2995,10 @@ class MainWindow(QMainWindow):
         )
         self._set_voice_value(self._cmb_volc_voice, getattr(cfg, "volc_speaker_id", "") or "")
         self._spn_speech_rate.setValue(int(getattr(cfg, "volc_speech_rate", 0) or 0))
-        self._spn_history.setValue(int(getattr(cfg, "subtitle_history_lines", 2) or 0))
+        self._spn_history.setValue(cfg.subtitle_history_lines)
         self._chk_transcript_logging.setChecked(cfg.transcript_logging_enabled)
         self._spn_transcript_retention.setValue(cfg.transcript_retention_days)
-        self._chk_show_original.setChecked(bool(getattr(cfg, "show_original_in_overlay", True)))
+        self._chk_show_original.setChecked(cfg.show_original_in_overlay)
         self._chk_subtitle_auto_hide.setChecked(bool(cfg.subtitle_auto_hide))
         self._chk_subtitle_merged.blockSignals(True)
         self._chk_subtitle_merged.setChecked(bool(cfg.subtitle_merged))
@@ -2652,11 +3006,12 @@ class MainWindow(QMainWindow):
         self._chk_advanced.blockSignals(True)
         self._chk_advanced.setChecked(bool(getattr(cfg, "show_advanced_devices", False)))
         self._chk_advanced.blockSignals(False)
-        # Re-enumerate so advanced loopback list matches checkbox
-        self._populate_devices()
+        # The setup dialog already uses the current list. Do not rescan on commit.
+        if refresh_devices:
+            self._populate_devices()
         self._select_device(self._cmb_input, cfg.input_device, cfg.input_device_name)
-        if cfg.output_device is not None or cfg.output_device_name:
-            self._select_device(self._cmb_output, cfg.output_device, cfg.output_device_name)
+        self._select_device(self._cmb_output, cfg.output_device, cfg.output_device_name)
+        self._select_device(self._cmb_monitor, cfg.monitor_device, cfg.monitor_device_name)
         self._select_device(self._cmb_loopback, cfg.loopback_device, cfg.loopback_device_name)
         self._rebind_devices_by_name()
         self._apply_advanced_visibility()
@@ -2699,6 +3054,7 @@ class MainWindow(QMainWindow):
         for field, combo in (
             ("input_device", self._cmb_input),
             ("output_device", self._cmb_output),
+            ("monitor_device", self._cmb_monitor),
             ("loopback_device", self._cmb_loopback),
         ):
             if combo.currentData(self._DEVICE_MISSING_ROLE):
@@ -2736,26 +3092,22 @@ class MainWindow(QMainWindow):
         if btn is None:
             return
         dirty = self._is_dirty()
-        btn.setText("保存*" if dirty else "保存")
-        if dirty:
-            btn.setToolTip(
-                "有未保存的修改，点击保存后生效。\n"
-                "浮层上的拖动、锁定、滚轮调整和字幕显隐开关是即时的，不需要保存。"
-            )
-        else:
-            btn.setToolTip(
-                "设置已与本地配置同步。\n通道相关项保存后，需重新开启通道才会应用到正在运行的会话。"
-            )
+        btn.setText("保存更改" if dirty else "保存")
+        btn.setEnabled(dirty)
+        btn.setToolTip("通道设置在下次启动时生效" if dirty else "没有未保存的修改")
 
     def _commit_from_ui(self, *, persist: bool = True, apply: bool = True) -> bool:
         """UI draft → self._config (+ disk); ``apply`` puts the saved settings into effect."""
-        if apply:
-            self._confirm_mode_switch()
         previous = self._config
         try:
             updated = self._collect_config_from_ui()
+            if self._model_actions.busy and (
+                updated.model_dir != previous.model_dir
+                or updated.model_mirror != previous.model_mirror
+            ):
+                raise ValueError("请先完成或取消下载，再更改模型目录或下载源")
             if updated.model_dir != previous.model_dir:
-                self._check_model_dir(updated.model_dir)
+                check_model_dir(updated.model_dir)
             if persist:
                 cleared = {
                     field
@@ -2780,6 +3132,13 @@ class MainWindow(QMainWindow):
             "economy_nllb_model",
             "economy_hymt_model",
             "economy_asr_backend",
+            "economy_mt_backend",
+            "economy_tts_backend",
+            "economy_asr_device",
+            "economy_mt_device",
+            "economy_tts_device",
+            "source_language",
+            "target_language",
             "economy_asr_mic_model",
             "economy_asr_game_model",
             "device_preference",
@@ -2806,12 +3165,30 @@ class MainWindow(QMainWindow):
         changed = {
             name for name in type(cfg).model_fields if getattr(previous, name) != getattr(cfg, name)
         }
+        if self._pipeline and "transcript_logging_enabled" in changed:
+            self._pipeline.set_transcript_logging(cfg.transcript_logging_enabled)
+        if self._mic_control and changed & {
+            "input_device",
+            "input_device_name",
+            "output_device",
+            "output_device_name",
+            "monitor_device",
+            "monitor_device_name",
+            "mic_mode",
+            "mic_hold_key",
+            "play_mic_voice",
+            "hotkeys",
+            "music_hold_key",
+            "music_play_mode",
+        }:
+            self._mute_mic()
+            self._append_log("麦克风路由或快捷键已更改，请重新开启麦克风。")
         if "theme_mode" in changed:
             self._theme = cfg.theme_mode
             self._apply_theme()
             self._append_log(f"主题已切换为「{self._cmb_theme.currentText()}」")
         if changed & {"model_dir", "model_mirror"}:
-            self._apply_model_storage()
+            apply_model_storage(self._config)
             self._refresh_model_sources()
         if "model_dir" in changed:
             from src.utils.resource_paths import model_resource_root
@@ -2822,6 +3199,7 @@ class MainWindow(QMainWindow):
             )
         engine = {name: getattr(cfg, name) for name in changed & self._ENGINE_RELOAD_FIELDS}
         if "translation_mode" in changed:
+            self._refresh_usage_chip(self._usage_tracker.state)
             self._apply_translation_mode({**engine, "translation_mode": cfg.translation_mode})
         elif engine:
             stopped = self._reset_economy_engine(engine)
@@ -2831,7 +3209,8 @@ class MainWindow(QMainWindow):
                 else "引擎/模型设置已保存，将在下次启动通道时生效"
             )
             self._append_log(msg)
-            show_toast(msg)
+            if stopped:
+                show_toast("通道已停止，请重新开启")
         if "subtitle_merged" in changed:
             self._sync_show_toggles()
             self._reopen_overlays()
@@ -2918,12 +3297,17 @@ class MainWindow(QMainWindow):
             subtitle_font_family=self._cmb_subtitle_font.currentData() or "",
             log_dir=self._config.log_dir,
             debug_mode=self._config.debug_mode,
+            offline_on_start=self._chk_offline.isChecked(),
             subtitle_window_positions=self._config.subtitle_window_positions,
             enable_mic=self._chk_enable_mic.isChecked(),
             enable_game=self._chk_enable_game.isChecked(),
             show_mic_subtitle=self._chk_show_mic.isChecked(),
             show_game_subtitle=self._chk_show_game.isChecked(),
             play_mic_voice=self._chk_play_mic.isChecked(),
+            mic_mode=self._cmb_mic_mode.currentData(),
+            mic_hold_key=self._edt_mic_hold.combo(),
+            monitor_device=self._cmb_monitor.currentData(),
+            monitor_device_name=self._combo_device_name(self._cmb_monitor),
             play_game_voice=self._chk_play_game.isChecked(),
             input_device=self._cmb_input.currentData(),
             output_device=self._cmb_output.currentData(),
@@ -2953,25 +3337,8 @@ class MainWindow(QMainWindow):
             ),
             **self._collect_economy_mt_fields(),
             **self._collect_tts_fields(),
-            economy_nllb_model=(
-                self._cmb_nllb_model.currentData()
-                if hasattr(self, "_cmb_nllb_model") and self._cmb_nllb_model.currentData()
-                else getattr(
-                    self._config,
-                    "economy_nllb_model",
-                    "JustFrederik/nllb-200-distilled-600M-ct2-int8",
-                )
-                or "JustFrederik/nllb-200-distilled-600M-ct2-int8"
-            ),
-            # Picking an NLLB model in settings counts as finishing the first-run choice.
-            economy_offline_setup_done=bool(
-                getattr(self._config, "economy_offline_setup_done", False)
-                or (
-                    hasattr(self, "_cmb_nllb_model")
-                    and self._cmb_nllb_model.currentData()
-                    and self._cmb_nllb_model.currentData() != self._config.economy_nllb_model
-                )
-            ),
+            economy_nllb_model=self._cmb_nllb_model.currentData()
+            or self._config.economy_nllb_model,
             model_dir=self._model_dir_draft(),
             model_mirror=(
                 self._cmb_model_mirror.currentData()
@@ -3040,7 +3407,7 @@ class MainWindow(QMainWindow):
             vad_sensitivity=self._cmb_vad_sens.currentData() or "medium",
             vad_open_ms=int(getattr(self, "_vad_open_ms", self._config.vad_open_ms)),
             vad_hangover_ms=int(getattr(self, "_vad_hangover_ms", self._config.vad_hangover_ms)),
-            vad_preroll_ms=int(getattr(self._config, "vad_preroll_ms", 300) or 300),
+            vad_preroll_ms=self._config.vad_preroll_ms,
             vad_barge_in_ms=int(getattr(self._config, "vad_barge_in_ms", 200) or 200),
             quality_preset=self._cmb_quality.currentData() or "balanced",
             capture_backend=self._cmb_capture_backend.currentData() or "auto",
@@ -3055,6 +3422,9 @@ class MainWindow(QMainWindow):
             dota_coach_arm_seconds=int(getattr(self._config, "dota_coach_arm_seconds", 12) or 12),
         )
 
+    def _sync_duck_gain(self) -> None:
+        self._spn_duck_gain.setVisible(self._cmb_original_audio.currentData() == "duck")
+
     def _on_quality_preset_changed(self) -> None:
         from src.core.quality_presets import apply_quality_preset
 
@@ -3066,21 +3436,9 @@ class MainWindow(QMainWindow):
         self._vad_open_ms = params.vad_open_ms
         self._vad_hangover_ms = params.vad_hangover_ms
         self._append_log(
-            f"质量档位 → {self._cmb_quality.currentText()} "
+            f"送流策略 → {self._cmb_quality.currentText()} "
             f"(open={params.vad_open_ms}ms hangover={params.vad_hangover_ms}ms)"
         )
-
-    def _confirm_mode_switch(self) -> None:
-        """First switch to economy mode needs the offline model choice; cancel keeps the engine."""
-        mode = self._cmb_translation_mode.currentData() or "volc"
-        if mode != "economy" or self._config.translation_mode == "economy":
-            return
-        if self._ensure_economy_offline_setup():
-            return
-        self._cmb_translation_mode.blockSignals(True)
-        self._select_combo_data(self._cmb_translation_mode, self._config.translation_mode)
-        self._cmb_translation_mode.blockSignals(False)
-        self._append_log("未完成本地模型设置，翻译引擎保持不变")
 
     def _apply_translation_mode(self, update: dict[str, Any]) -> None:
         """Saved a new engine: stop channels so the next start builds it."""
@@ -3119,7 +3477,7 @@ class MainWindow(QMainWindow):
                     if raw == "live_captions" and not sys.platform.startswith("win"):
                         self._append_log("Live Captions 仅支持 Windows；已自动切换为本地 ASR")
                     self._append_log("经济模式已使用本地 ASR，无需 DashScope API Key")
-            elif not (
+            elif asr_pref in ("dashscope", "qwen_flash") and not (
                 (
                     self._txt_dashscope_key.text().strip()
                     if hasattr(self, "_txt_dashscope_key")
@@ -3127,13 +3485,9 @@ class MainWindow(QMainWindow):
                 )
                 or resolve_dashscope_api_key(self._config)
             ):
-                warn = (
-                    "经济模式云端 ASR 需要 DashScope API Key"
-                    "（设置页填写或环境变量 DASHSCOPE_API_KEY），"
-                    "或切换为「本地 ASR / Live Captions」"
-                )
+                warn = "请在「云端服务」填写 DashScope API Key，或改用本地识别。"
                 self._append_log(warn)
-                show_toast(warn)
+                show_toast(warn, ms=4000)
 
     def _reset_economy_engine(self, update: dict[str, Any]) -> bool:
         if (getattr(self._config, "translation_mode", "volc") or "volc") != "economy":
@@ -3151,11 +3505,11 @@ class MainWindow(QMainWindow):
             return False
         stopped = bool(pipeline.active_channels() or self._channel_busy)
         if stopped:
-            self._close_overlays()
+            self._disarm_mic()
+            self._clear_session_display()
             self._timer.stop()
             self._btn_stop.setEnabled(False)
             self._progress.setVisible(False)
-            self._badge.setText("Idle")
 
         def work() -> Callable[[], None]:
             if pipeline.active_channels():
@@ -3164,37 +3518,8 @@ class MainWindow(QMainWindow):
             pipeline._config = pipeline._config.model_copy(update=update)
             return self._on_enable_toggled
 
-        self._run_channel_op(("mic", "game"), work)
+        self._channel_ops.run(("mic", "game"), work)
         return stopped
-
-    def _ensure_economy_offline_setup(self) -> bool:
-        """Show first-run offline model dialog if needed. Returns False if cancelled."""
-        if bool(getattr(self._config, "economy_offline_setup_done", False)):
-            return True
-
-        from src.gui.offline_model_dialog import OfflineModelDialog
-
-        dlg = OfflineModelDialog(
-            current_model_id=getattr(self._config, "economy_nllb_model", None),
-            parent=self,
-        )
-        if dlg.exec() != dlg.DialogCode.Accepted:
-            return False
-
-        model_id = dlg.selected_nllb_model_id()
-        self._config = self._config.model_copy(
-            update={
-                "economy_nllb_model": model_id,
-                "economy_offline_setup_done": True,
-            }
-        )
-        if hasattr(self, "_cmb_nllb_model"):
-            self._cmb_nllb_model.blockSignals(True)
-            self._select_combo_data(self._cmb_nllb_model, model_id)
-            self._cmb_nllb_model.blockSignals(False)
-        self._persist_config()
-        self._append_log(f"已选择本地翻译模型：{model_id}")
-        return True
 
     _PREVIEW_LINES: tuple[tuple[str, str], ...] = (
         ("zh", "你好，这是语音试听，欢迎使用实时同传。"),
@@ -3239,6 +3564,10 @@ class MainWindow(QMainWindow):
 
         from src.engines.pipeline.engine import build_tts
 
+        if offline.enabled():
+            from src.engines.pipeline.offline_resources import check_voice
+
+            check_voice(config, "zh")
         tts = build_tts(config)
         # Preview the chosen engine itself, not the Edge fallback.
         tts = getattr(tts, "inner", tts)
@@ -3349,6 +3678,10 @@ class MainWindow(QMainWindow):
 
     def _on_resource_tick(self) -> None:
         """定时刷新资源占用标签."""
+        metrics = getattr(self._pipeline, "write_metrics", None)
+        summary = metrics.summary() if metrics is not None else ""
+        self._write_stats.setText(summary)
+        self._write_stats.setVisible(bool(summary))
         if not hasattr(self, "_lbl_resource") or self._resource_monitor is None:
             return
         self._lbl_resource.setText(self._resource_monitor.format_text().replace(" | ", "\n"))
@@ -3383,6 +3716,9 @@ class MainWindow(QMainWindow):
         layout = QVBoxLayout(card)
         layout.setContentsMargins(16, 14, 16, 14)
         self._typed_panel = TypedTranslatePanel()
+        if offline.enabled():
+            self._typed_panel.setDisabled(True)
+            layout.addWidget(QLabel("离线模式已停用在线打字翻译和朗读。"))
         self._typed_panel.translated.connect(self._persist_typed_translation)
         layout.addWidget(self._typed_panel)
         return card
@@ -3588,10 +3924,10 @@ class MainWindow(QMainWindow):
     def _refresh_usage_chip(self, state: UsageState) -> None:
         if not hasattr(self, "_btn_usage"):
             return
-        self._btn_usage.setText(
-            f"用量 ¥{state.session_cost:.3f} / 累¥{state.total_cost:.2f} · "
-            f"{state.session_tokens:,}tok"
+        self._btn_usage.setVisible(
+            self._config.translation_mode == "volc" and not offline.enabled()
         )
+        self._btn_usage.setText(f"用量 ¥{state.session_cost:.3f}")
         tip = (
             f"本次会话：{state.session_tokens:,} tokens / ¥{state.session_cost:.4f}\n"
             f"累计：{state.total_tokens:,} tokens / ¥{state.total_cost:.4f}\n"
@@ -3644,9 +3980,6 @@ class MainWindow(QMainWindow):
             self._refresh_usage_chip(self._usage_tracker.state)
             QMessageBox.warning(self, "额度查询失败", str(exc))
 
-    def _on_device_guide(self) -> None:
-        self._on_detect_vb_cable()
-
     def _refresh_devices_button(self) -> QPushButton:
         btn = QPushButton("刷新设备")
         btn.setObjectName("ghostButton")
@@ -3657,14 +3990,16 @@ class MainWindow(QMainWindow):
     def _repopulate_devices_keeping_selection(self) -> None:
         picks = [
             (c, c.currentData(), self._combo_device_name(c))
-            for c in (self._cmb_input, self._cmb_output, self._cmb_loopback)
+            for c in (self._cmb_input, self._cmb_output, self._cmb_monitor, self._cmb_loopback)
         ]
         self._populate_devices()
         for combo, idx, name in picks:
-            if idx is not None or combo is not self._cmb_output:
-                self._select_device(combo, idx, name)
+            self._select_device(combo, idx, name)
 
     def _on_refresh_devices(self) -> None:
+        if self._setup_dialog or (self._pending_setup and not self._pending_setup.done()):
+            self._append_log("设备检查尚未结束，请稍后刷新。")
+            return
         running = bool(
             self._channel_busy or (self._pipeline is not None and self._pipeline.active_channels())
         )
@@ -3694,22 +4029,94 @@ class MainWindow(QMainWindow):
             if row is not None:
                 row.setVisible(True)
 
-    def _on_detect_vb_cable(self) -> None:
-        inputs = list(getattr(self, "_device_cache_inputs", None) or [])
-        outputs = list(getattr(self, "_device_cache_outputs", None) or [])
-        if not inputs and not outputs:
-            # Fresh scan
-            self._populate_devices()
-            inputs = list(getattr(self, "_device_cache_inputs", None) or [])
-            outputs = list(getattr(self, "_device_cache_outputs", None) or [])
-        report = detect_vb_cable_link(inputs=inputs, outputs=outputs)
-        # Offer auto-apply CABLE Input if found and output empty/default
-        if report.has_cable_input and self._cmb_output.currentData() is None:
-            self._select_combo_data(self._cmb_output, report.cable_input_id)
-            self._append_log(f"已自动选择译文输出：{report.cable_input_name}")
-        title = "虚拟声卡检测 · 通过" if report.ok else "虚拟声卡检测 · 不完整"
-        QMessageBox.information(self, title, report.summary())
-        self._append_log(title)
+    def _setup_devices(self) -> DeviceOptions:
+        def endpoints(combo: QComboBox) -> list[Endpoint]:
+            return [
+                Endpoint(combo.itemData(i), str(combo.itemData(i, self._DEVICE_NAME_ROLE)))
+                for i in range(combo.count())
+                if combo.itemData(i) is not None
+                and combo.itemData(i, self._DEVICE_NAME_ROLE)
+                and not combo.itemData(i, self._DEVICE_MISSING_ROLE)
+            ]
+
+        cables = [
+            str(d["index"]) if str(d["index"]).endswith(".monitor") else str(d["name"])
+            for d in self._device_cache_inputs
+            if is_vb_cable_capture(d["name"], d["index"])
+            or (str(d["index"]).endswith(".monitor") and is_vb_cable_input(d["name"], d["index"]))
+        ]
+        return DeviceOptions(
+            endpoints(self._cmb_input),
+            endpoints(self._cmb_output),
+            endpoints(self._cmb_loopback),
+            list(dict.fromkeys(cables)),
+        )
+
+    def open_quick_setup(self, *, first_run: bool = False, diagnostics_only: bool = False) -> None:
+        if self._closing or self._setup_dialog is not None or self._model_actions.busy:
+            return
+        if (
+            self._channel_busy
+            or (self._pending_setup and not self._pending_setup.done())
+            or (self._pipeline and self._pipeline.active_channels())
+            or self._music.is_playing
+            or (self._preview_thread and self._preview_thread.is_alive())
+        ):
+            self._show_error_once("设备使用中", "请先停止同传、音乐和试听，再检查设备。")
+            return
+        if not (first_run or diagnostics_only) and self._is_dirty():
+            choice = self._ask_unsaved("进入快速设置")
+            if choice == "discard":
+                self._load_config_into_ui()
+            elif choice != "save" or not self._commit_from_ui() or self._channel_busy:
+                return
+        dialog = QuickSetupDialog(
+            self,
+            config=self._config,
+            devices=self._setup_devices(),
+            languages=_LANG_LABELS,
+            executor=self._channel_ops.executor,
+            commit=None if diagnostics_only else self._save_setup,
+            first_run=first_run,
+        )
+        self._setup_dialog = dialog
+        self._music_hold.set_enabled(False)
+        dialog.finished.connect(self._setup_finished)
+        dialog.open()
+
+    def _setup_finished(self) -> None:
+        dialog, self._setup_dialog = self._setup_dialog, None
+        if dialog is not None:
+            self._pending_setup = dialog.pending
+            dialog.deleteLater()
+        self._music_hold.set_enabled(True)
+
+    def _save_setup(self, choices: SetupChoices) -> None:
+        previous = self._config
+        updated = choices.build(previous)
+        save_config(updated)
+        self._config = updated
+        try:
+            self._load_config_into_ui(refresh_devices=False)
+            self._apply_saved_changes(previous)
+            self._show_page(0)
+        except Exception:
+            logger.exception("Failed to apply saved quick setup")
+            self._show_error_once("配置已保存", "未能刷新当前界面，请重启声渡后使用。")
+            return
+        self._append_log("快速设置已保存")
+        if updated.offline_on_start and not offline.enabled():
+            self._status_label.setText("已保存，请重启")
+        else:
+            self._restore_status_label()
+        if choices.cloud:
+            from src.core.volc_engine import resolve_volc_credentials
+
+            key, token, _ = resolve_volc_credentials(
+                updated.volc_api_key, updated.volc_access_token
+            )
+            if not key or (key.isdigit() and not token):
+                show_toast("请在「设置 → 云端服务」补全火山密钥", ms=4000)
 
     def _combo_label(self, combo: QComboBox) -> str:
         return combo.currentText() or ""
@@ -3742,6 +4149,21 @@ class MainWindow(QMainWindow):
         show_toast("已自动避开虚拟线冲突")
 
     def _validate_devices_for_start(self, channel: Literal["mic", "game"]) -> bool:
+        if channel == "mic" and (problem := mic_problem(self._config)):
+            QMessageBox.warning(self, "麦克风未开启", problem)
+            return False
+        app_mode = self._config.capture_backend == "application"
+        if (
+            channel == "game"
+            and app_mode
+            and not isinstance(self._cmb_application.currentData(), ApplicationTarget)
+        ):
+            QMessageBox.warning(
+                self,
+                "未选择应用",
+                "请在游戏声音处刷新应用，选择正在播放的来源。不会自动改用系统混音。",
+            )
+            return False
         missing = self._missing_devices(channel)
         if missing:
             QMessageBox.warning(
@@ -3752,7 +4174,8 @@ class MainWindow(QMainWindow):
                 + "\n\n请插上设备后点「刷新设备」，或在下拉框里改选其它设备。",
             )
             return False
-        self._try_auto_avoid_shared_cable(channel)
+        if not app_mode:
+            self._try_auto_avoid_shared_cable(channel)
         mic_active = self._pipeline is not None and self._pipeline.is_channel_active(
             Direction.OUTBOUND
         )
@@ -3765,8 +4188,8 @@ class MainWindow(QMainWindow):
             input_name=self._combo_label(self._cmb_input),
             output_device=self._cmb_output.currentData(),
             output_name=self._combo_label(self._cmb_output),
-            loopback_device=self._cmb_loopback.currentData(),
-            loopback_name=self._combo_label(self._cmb_loopback),
+            loopback_device="application" if app_mode else self._cmb_loopback.currentData(),
+            loopback_name="指定应用" if app_mode else self._combo_label(self._cmb_loopback),
             play_mic_voice=self._chk_play_mic.isChecked(),
             play_game_voice=self._chk_play_game.isChecked(),
             mic_channel_active=mic_active,
@@ -3818,6 +4241,8 @@ class MainWindow(QMainWindow):
         from src.gui.hotkey_dialog import HotkeyDialog
 
         # Pause so capturing combos won't also trigger channel start/stop
+        if self._mic_control and self._mic_control.mode == "hold":
+            self._mute_mic()
         self._hotkeys_capturing = True
         self._hotkeys.pause()
         if self._app_hotkeys is not None:
@@ -3836,7 +4261,7 @@ class MainWindow(QMainWindow):
             self._update_save_button()
 
     def _on_hotkey(self, action: str) -> None:
-        if getattr(self, "_hotkeys_capturing", False):
+        if self._setup_dialog is not None or getattr(self, "_hotkeys_capturing", False):
             return
         # Debounce double-fire from global + in-window shortcuts
         now = time.monotonic()
@@ -3847,6 +4272,7 @@ class MainWindow(QMainWindow):
 
         handlers: dict[str, Callable[[], None]] = {
             "toggle_mic": lambda: self._on_channel_toggle("mic"),
+            "mute_mic": self._mute_mic,
             "toggle_game": lambda: self._on_channel_toggle("game"),
             "stop_all": self._on_stop,
             "toggle_mic_overlay": lambda: self._chk_show_mic.toggle(),
@@ -3866,25 +4292,24 @@ class MainWindow(QMainWindow):
             return
         label = HOTKEY_LABELS.get(action, action)
         self._append_log(f"快捷键触发：{label}")
-        # Dota 教练有自己的待命/结果 toast；常用语直接输入，不弹提示
-        if action != "dota_coach_ask" and not action.startswith("phrase_"):
+        # Background shortcuts need feedback only when the action has none of its own.
+        if not self.isActiveWindow() and action in {
+            "toggle_mic",
+            "mute_mic",
+            "toggle_game",
+            "stop_all",
+            "toggle_mic_overlay",
+            "toggle_game_overlay",
+            "toggle_all_overlays",
+            "music_stop",
+        }:
             show_toast(label)
         handler()
 
     def _on_music_hotkey_play_pause(self) -> None:
-        if self._music.is_playing:
-            self._music.pause()
-            self._append_log("音乐已暂停")
+        if self._music.is_playing or self._music.is_loaded:
+            self._on_music_pause()
             return
-        if self._music.is_loaded:
-            try:
-                self._music.resume()
-                self._show_music_sidebar()
-                self._append_log("音乐继续播放")
-            except Exception as exc:
-                QMessageBox.warning(self, "播放失败", str(exc))
-            return
-        # Not loaded yet — try start from current combo selection
         self._start_music_playback(show_conflict_warn=False)
 
     def _toggle_music_sidebar(self) -> None:
@@ -3905,8 +4330,12 @@ class MainWindow(QMainWindow):
     def _on_save(self) -> None:
         if not self._commit_from_ui(persist=True):
             return
-        self._status_label.setText("状态：配置已保存")
         msg = "配置已保存"
+        if self._config.offline_on_start != offline.enabled():
+            msg += "，网络模式需重启生效"
+            self._status_label.setText("网络模式需重启生效")
+        elif not self._model_loading_names and not self._download_status_active:
+            self._restore_status_label()
         if self._pipeline is not None and self._pipeline.active_channels():
             self._pipeline._config = self._config
             self._pipeline._input_device = self._config.input_device
@@ -3920,11 +4349,9 @@ class MainWindow(QMainWindow):
         self._config.subtitle_window_positions[key] = geom
         self._geometry_save_timer.start()
 
-    def _on_lock_changed(self, key: str, locked: bool) -> None:
-        self._config.overlay_locked[key] = locked
-        label = {"outbound": "麦克风", "inbound": "游戏"}.get(key, "")
-        self._append_log(f"{label}字幕已{'锁定（点击穿透）' if locked else '解锁'}")
-        self._persist_config()
+    def _refresh_adjust_button(self) -> None:
+        active = any(not o.is_locked() for o in self._overlay_windows())
+        self._btn_adjust.setText("✓   完成调整" if active else "▣   调整字幕")
 
     def _overlay_windows(self) -> list[SubtitleOverlay]:
         """Open overlay windows; a merged window serves both directions."""
@@ -3941,13 +4368,11 @@ class MainWindow(QMainWindow):
             self._overlays[direction] = overlay
             return overlay
         key = MERGED_KEY if merged else direction.value
-        locked = bool(self._config.overlay_locked.get(key, False))
         look = self._saved_overlay_appearance()
         overlay = SubtitleOverlay(
             None if merged else direction,
             font_size=cfg.subtitle_font_size,
             opacity=cfg.subtitle_opacity,
-            locked=locked,
             history_lines=cfg.subtitle_history_lines,
             show_original=cfg.show_original_in_overlay,
             text_color=look["text_color"],
@@ -3955,7 +4380,7 @@ class MainWindow(QMainWindow):
             font_family=look["font_family"],
             auto_hide=cfg.subtitle_auto_hide,
             on_geometry_changed=self._on_geometry_changed,
-            on_lock_changed=self._on_lock_changed,
+            on_adjustment_changed=self._refresh_adjust_button,
             on_font_size_requested=self._on_overlay_font_requested,
             on_opacity_requested=self._on_overlay_opacity_requested,
         )
@@ -3963,7 +4388,6 @@ class MainWindow(QMainWindow):
         pos = self._config.subtitle_window_positions.get(key)
         if pos:
             overlay.restore_geometry_tuple(pos)
-        overlay.show()
         self._overlays[direction] = overlay
         return overlay
 
@@ -3975,14 +4399,25 @@ class MainWindow(QMainWindow):
             overlay.clear_speaker(direction)
         else:
             overlay.close()
+            self._refresh_adjust_button()
+
+    def _clear_channel_preview(self, direction: Direction) -> None:
+        box = self._mic_preview if direction == Direction.OUTBOUND else self._game_preview
+        self._set_preview(box, "", "")
+
+    def _clear_session_display(self) -> None:
+        for direction in Direction:
+            self._clear_channel_preview(direction)
+        self._close_overlays()
 
     def _close_overlays(self) -> None:
         for overlay in self._overlay_windows():
             overlay.close()
         self._overlays.clear()
+        self._refresh_adjust_button()
 
     def _reopen_overlays(self) -> None:
-        was_open = bool(self._overlays)
+        was_open = self._pipeline_running() or any(o.isVisible() for o in self._overlay_windows())
         self._close_overlays()
         if was_open:
             self._sync_overlays_visibility(preview=not self._pipeline_running())
@@ -3991,16 +4426,12 @@ class MainWindow(QMainWindow):
         return self._pipeline is not None and bool(self._pipeline.active_channels())
 
     def _on_preview_overlays(self) -> None:
-        # Ensure at least one overlay checkbox is on for preview
-        if not self._chk_show_mic.isChecked() and not self._chk_show_game.isChecked():
-            self._chk_show_game.setChecked(True)
-            self._chk_show_mic.setChecked(True)
+        overlays = self._overlay_windows()
+        if any(not o.is_locked() for o in overlays):
+            for overlay in overlays:
+                overlay.end_adjustment()
+            return
         self._sync_overlays_visibility(preview=True)
-        # Unlock so user can drag/resize after a previous lock
-        for overlay in self._overlay_windows():
-            if overlay.is_locked():
-                overlay.set_locked(False)
-        self._append_log("已打开字幕浮层，可拖拽 / 缩放；双击锁定，要再调整就再点「调整字幕」")
 
     def _on_look_changed(self, *_args: Any) -> None:
         self._update_save_button()
@@ -4019,7 +4450,7 @@ class MainWindow(QMainWindow):
         return self._spn_opacity.value() / 100.0
 
     def _set_overlay_state(self, **changes: Any) -> None:
-        """Wheel/menu tweaks on the overlay itself apply and save at once, like dragging it."""
+        """Menu tweaks on the overlay itself apply and save at once, like dragging it."""
         self._config = self._config.model_copy(update=changes)
         for spin, value in (
             (self._spn_font, changes.get("subtitle_font_size")),
@@ -4102,7 +4533,7 @@ class MainWindow(QMainWindow):
             (self._btn_text_color, text_color),
             (self._btn_bg_color, background_color),
         ):
-            button.setEnabled(not follow)
+            button.setVisible(not follow)
             button.setIcon(self._color_swatch(color))
 
     # ------------------------------------------------------------ pipeline
@@ -4125,6 +4556,7 @@ class MainWindow(QMainWindow):
         self._pipeline = TranslationPipeline(self._config)
         self._pipeline.status_changed.connect(self._on_status_changed)
         self._pipeline.subtitle_ready.connect(self._on_subtitle_ready)
+        self._pipeline.subtitle_cancelled.connect(self._on_subtitle_cancelled)
         self._pipeline.latency_reported.connect(self._on_latency_reported)
         self._pipeline.error_occurred.connect(self._on_error)
         self._pipeline.log_message.connect(self._append_log)
@@ -4137,6 +4569,9 @@ class MainWindow(QMainWindow):
         return self._pipeline
 
     def _start_one_channel(self, channel: Literal["mic", "game"]) -> None:
+        if self._model_actions.busy:
+            show_toast("请先完成或取消模型下载")
+            return
         if self._is_dirty():
             reply = QMessageBox.question(
                 self,
@@ -4151,18 +4586,22 @@ class MainWindow(QMainWindow):
                 return
             self._append_log("配置已保存，正在启动通道…")
 
-        if self._config.source_language == self._config.target_language:
-            QMessageBox.warning(self, "配置错误", "源语言和目标语言不能相同。")
+        direct = channel == "mic" and self._config.mic_mode == "direct"
+        if not direct and self._config.offline_on_start and not offline.enabled():
+            self._show_error_once(
+                "请重启声渡", "已选择离线启动。请重启后再开启翻译，避免联网下载。"
+            )
             return
-
-        mode = getattr(self._config, "translation_mode", "volc") or "volc"
-        if mode == "economy" and not self._ensure_economy_offline_setup():
+        if not direct and self._config.source_language == self._config.target_language:
+            QMessageBox.warning(self, "配置错误", "源语言和目标语言不能相同。")
             return
 
         if not self._validate_devices_for_start(channel):
             return
 
+        control = None
         if channel == "mic":
+            control = self._arm_mic()
             self._chk_enable_mic.setChecked(True)
         else:
             self._chk_enable_game.setChecked(True)
@@ -4182,18 +4621,26 @@ class MainWindow(QMainWindow):
         self._progress.setVisible(True)
         self._progress.setRange(0, 0)
         self._append_log(f"正在启动{label}通道…")
+        app_mode = channel == "game" and self._config.capture_backend == "application"
+        target = self._cmb_application.currentData() if app_mode else None
+        source = "指定应用" if app_mode else repr(self._config.loopback_device)
         self._append_log(
             f"设备: mic={self._config.input_device!r}, "
-            f"loopback={self._config.loopback_device!r}, "
+            f"游戏声音={source}, "
             f"out={self._config.output_device!r}"
         )
 
         def work() -> Callable[[], None]:
             try:
-                ok, reason = pipeline.can_start()
+                ok, reason = (True, "") if direct else pipeline.can_start()
                 if not ok:
                     raise RuntimeError(reason)
-                pipeline.start_channel(direction, play_voice=play_voice)
+                if control is not None:
+                    pipeline.start_channel(direction, play_voice=play_voice, mic_control=control)
+                elif app_mode:
+                    pipeline.start_channel(direction, play_voice=play_voice, application=target)
+                else:
+                    pipeline.start_channel(direction, play_voice=play_voice)
             except Exception as exc:
                 if not pipeline.active_channels():
                     with contextlib.suppress(Exception):
@@ -4205,37 +4652,7 @@ class MainWindow(QMainWindow):
                 self._finish_channel_start, channel, pipeline, play_voice, reason, None
             )
 
-        self._run_channel_op(channel, work)
-
-    def _run_channel_op(
-        self,
-        channels: Literal["mic", "game"] | tuple[Literal["mic", "game"], ...],
-        work: Callable[[], Callable[[], None]],
-    ) -> None:
-        """Run ``work`` on the serial channel worker; its result runs on the GUI thread."""
-        names = (channels,) if isinstance(channels, str) else channels
-        self._channel_busy.update(names)
-        self._refresh_channel_buttons()
-
-        def run() -> None:
-            try:
-                done = work()
-            except Exception as exc:
-                logger.exception("Channel operation failed")
-                done = functools.partial(self._append_log, f"通道操作失败: {exc}")
-
-            def finish() -> None:
-                self._channel_busy.subtract(names)
-                self._channel_busy = +self._channel_busy
-                if self._closing:
-                    return
-                done()
-                self._refresh_channel_buttons()
-
-            if not self._closing:
-                self._channel_bridge.finished.emit(finish)
-
-        self._channel_ops.submit(run)
+        self._channel_ops.run(channel, work)
 
     def _finish_channel_start(
         self,
@@ -4247,6 +4664,8 @@ class MainWindow(QMainWindow):
     ) -> None:
         label = "麦克风" if channel == "mic" else "游戏字幕"
         if error is not None:
+            if channel == "mic":
+                self._disarm_mic()
             self._append_log(f"{label}启动失败: {error}")
             self._show_error_once("启动失败", str(error))
             # A still-queued operation (e.g. the other channel starting) owns this pipeline too.
@@ -4262,12 +4681,18 @@ class MainWindow(QMainWindow):
                 self._restore_status_label()
             self._on_enable_toggled()
             return
+        if channel in self._channel_busy or pipeline is not self._pipeline:
+            # A stop/reset was queued while this channel was starting.
+            return
+        if channel == "mic" and self._mic_control and self._mic_control.mode == "hold":
+            self._mic_hold.set_enabled(not self._mic_local_only or self.isActiveWindow())
         if not self._timer.isActive():
             self._timer.start()
         self._sync_overlays_visibility(preview=False)
         mode = pipeline.mode
         mode_label = "火山" if mode == "volc" else "经济"
-        self._badge.setText(mode_label)
+        if channel == "mic" and self._mic_control and self._mic_control.mode == "direct":
+            mode_label = "原声直通"
         self._progress.setVisible(False)
         self._update_model_loading_indicator()
         self._restore_status_label()
@@ -4291,6 +4716,9 @@ class MainWindow(QMainWindow):
             self._refresh_channel_buttons()
             return
 
+        if channel == "mic":
+            self._disarm_mic()
+        self._clear_channel_preview(direction)
         self._drop_overlay(direction)
         pipeline = self._pipeline
 
@@ -4298,7 +4726,7 @@ class MainWindow(QMainWindow):
             pipeline.stop_channel(direction)
             return functools.partial(self._finish_channel_stop, label)
 
-        self._run_channel_op(channel, work)
+        self._channel_ops.run(channel, work)
 
     def _finish_channel_stop(self, label: str) -> None:
         self._append_log(f"{label}通道已关闭")
@@ -4306,18 +4734,11 @@ class MainWindow(QMainWindow):
             self._timer.stop()
             self._btn_stop.setEnabled(False)
             self._progress.setVisible(False)
-            self._status_label.setText("状态：已停止")
+            self._status_label.setText("已停止")
             self._set_latency(None)
-            self._badge.setText("Idle")
             self._append_log("全部通道已停止")
         else:
-            remaining = []
-            if self._pipeline.is_channel_active(Direction.INBOUND):
-                remaining.append("游戏")
-            if self._pipeline.is_channel_active(Direction.OUTBOUND):
-                remaining.append("麦克风")
-            self._status_label.setText("状态：运行中")
-            self._badge.setText("+".join(remaining))
+            self._restore_status_label()
         self._on_enable_toggled()
 
     def _on_start(self) -> None:
@@ -4361,8 +4782,17 @@ class MainWindow(QMainWindow):
         if "game" in self._channel_busy:
             self._btn_game.setText("…  处理中")
         self._btn_stop.setEnabled(mic_on or game_on)
-        self._btn_mic.setEnabled("mic" not in self._channel_busy)
-        self._btn_game.setEnabled("game" not in self._channel_busy)
+        self._on_enable_toggled()
+        mic_busy = "mic" in self._channel_busy
+        for item in (self._cmb_mic_mode, self._edt_mic_hold, self._cmb_monitor):
+            item.setEnabled(not mic_busy and not mic_on)
+        self._btn_mute.setEnabled(self._mic_control is not None and not self._mic_control.closed)
+        if not mic_busy and not mic_on and self._mic_control:
+            self._disarm_mic()
+        self._update_mic_state()
+        can_pick = "game" not in self._channel_busy and not game_on
+        self._application_row.setEnabled(can_pick)
+        self._cmb_capture_backend.setEnabled(can_pick)
 
     def _set_running_ui(self, running: bool) -> None:
         # Kept for compatibility; prefer _refresh_channel_buttons
@@ -4374,6 +4804,7 @@ class MainWindow(QMainWindow):
 
     def _on_stop(self) -> None:
         """Stop all channels."""
+        self._disarm_mic()
         self._timer.stop()
         pipeline = self._pipeline
         if pipeline is not None:
@@ -4386,17 +4817,16 @@ class MainWindow(QMainWindow):
                     pipeline.stop_channel(direction)
                 elif pipeline.is_channel_active(direction) or channel in self._channel_busy:
                     # Queued behind a pending start so that channel ends up stopped too.
-                    self._run_channel_op(
+                    self._channel_ops.run(
                         channel,
                         functools.partial(self._stop_channel_work, pipeline, direction),
                     )
-        self._close_overlays()
+        self._clear_session_display()
         self._refresh_channel_buttons()
         self._on_enable_toggled()
         self._progress.setVisible(False)
-        self._status_label.setText("状态：已停止")
+        self._status_label.setText("已停止")
         self._set_latency(None)
-        self._badge.setText("Idle")
         self._append_log("已停止全部通道")
 
     @staticmethod
@@ -4407,33 +4837,38 @@ class MainWindow(QMainWindow):
         return lambda: None
 
     def _sync_overlays_visibility(self, *, preview: bool = False) -> None:
-        wanted: list[Direction] = []
-        mic_running = self._pipeline is not None and self._pipeline.is_channel_active(
-            Direction.OUTBOUND
-        )
-        game_running = self._pipeline is not None and self._pipeline.is_channel_active(
-            Direction.INBOUND
-        )
-        if self._chk_show_mic.isChecked() and (preview or mic_running):
-            wanted.append(Direction.OUTBOUND)
-        if self._chk_show_game.isChecked() and (preview or game_running):
-            wanted.append(Direction.INBOUND)
-
+        idle = not self._pipeline_running()
+        switches = {
+            Direction.INBOUND: self._chk_show_game,
+            Direction.OUTBOUND: self._chk_show_mic,
+        }
+        wanted = [
+            d
+            for d, box in switches.items()
+            if box.isChecked() and ((preview and idle) or self._accepts_subtitles(d))
+        ]
+        # Adjusting a hidden window must not permanently enable either channel.
+        if preview and not wanted:
+            wanted = [d for d in switches if idle or self._accepts_subtitles(d)]
         for direction in list(self._overlays):
             if direction not in wanted:
                 self._drop_overlay(direction)
-
         for direction in wanted:
             self._ensure_overlay(direction)
         self._apply_overlay_look()
-        if not preview:
-            return
-        for direction in wanted:
-            if direction == Direction.OUTBOUND:
-                sample = ("你好，能听到吗？", "Hello, can you hear me?")
-            else:
-                sample = ("Enemy spotted mid.", "中路发现敌人。")
-            self._overlays[direction].set_text(*sample, speaker=direction)
+        for overlay in self._overlay_windows():
+            if not preview:
+                overlay.end_adjustment()
+                continue
+            sample = None
+            if idle:
+                if self._overlays.get(Direction.INBOUND) is overlay:
+                    sample = Caption("Enemy spotted mid.", "中路发现敌人。", Direction.INBOUND)
+                else:
+                    sample = Caption(
+                        "你好，能听到吗？", "Hello, can you hear me?", Direction.OUTBOUND
+                    )
+            overlay.adjust(sample)
 
     def _start_channels(self, *, mic: bool, game: bool) -> None:
         """Compatibility helper used by older call paths."""
@@ -4441,6 +4876,82 @@ class MainWindow(QMainWindow):
             self._start_one_channel("mic")
         if game:
             self._start_one_channel("game")
+
+    def _sync_mic_mode(self) -> None:
+        mode = self._cmb_mic_mode.currentData()
+        self._edt_mic_hold.setVisible(mode == "hold")
+        self._cmb_monitor.setVisible(mode != "direct")
+        if mode == "direct":
+            self._cmb_monitor.setCurrentIndex(0)
+        self._update_mic_state()
+
+    def _capture_mic_binding(self, capturing: bool) -> None:
+        self._hotkeys_capturing = capturing
+        self._music_hold.set_enabled(not capturing)
+        self._pause_mic_for_binding(capturing)
+
+    def _pause_mic_for_binding(self, capturing: bool) -> None:
+        if capturing and self._mic_control and self._mic_control.mode == "hold":
+            self._mute_mic()
+
+    def _arm_mic(self) -> MicControl:
+        self._mic_hold.stop()
+        self._mic_hold.set_enabled(False)
+        self._mic_local_only = False
+        if self._config.mic_mode == "hold":
+            self._mic_hold.set_combo(self._config.mic_hold_key)
+            self._mic_local_only = not self._mic_hold.global_ok
+        self._mic_control = MicControl(
+            self._config.mic_mode, healthy=None if self._mic_local_only else self._mic_hold.healthy
+        )
+        self._mic_hold.on_change = self._mic_control.hold
+        return self._mic_control
+
+    def _disarm_mic(self) -> None:
+        if self._mic_control is not None:
+            self._mic_control.close()
+            if self._pipeline is not None:
+                self._pipeline.silence_mic()
+            self._mic_control = None
+        self._mic_hold.on_change = None
+        self._mic_hold.stop()
+        self._btn_mute.setEnabled(False)
+        self._update_mic_state()
+
+    def _mute_mic(self) -> None:
+        if self._mic_control is not None:
+            self._disarm_mic()
+            self._stop_one_channel("mic")
+
+    def _mic_focus_changed(self, state: Qt.ApplicationState) -> None:
+        if state != Qt.ApplicationState.ApplicationActive and self._mic_local_only:
+            self._mic_hold.set_enabled(False)
+            self._update_mic_state()
+        elif state == Qt.ApplicationState.ApplicationActive and "mic" not in self._channel_busy:
+            self._mic_hold.set_enabled(True)
+
+    def _update_mic_state(self) -> None:
+        control = self._mic_control
+        if control is None or control.closed:
+            message = "麦克风已关闭"
+            if self._cmb_mic_mode.currentData() == "direct":
+                message += " · 开启后持续发送原声，不经过翻译"
+        elif "mic" in self._channel_busy:
+            message = "麦克风准备中…"
+        elif control.mode == "hold":
+            message = (
+                "按住翻译中"
+                if control.stamp()
+                else f"等待按住 {combo_to_display(self._config.mic_hold_key)} · 未送入翻译"
+            )
+            if self._mic_local_only:
+                message += "（仅声渡窗口内有效）"
+        elif control.mode == "direct":
+            message = "原声直通中 · 持续发送，未接入翻译"
+        else:
+            message = "持续翻译中"
+        self._mic_state.setText(message)
+        self._mic_state.setVisible(message != "麦克风已关闭")
 
     def _on_process_tick(self) -> None:
         if self._pipeline is not None:
@@ -4458,15 +4969,14 @@ class MainWindow(QMainWindow):
                 detail = "、".join(names)
                 message = f"正在下载或加载模型：{detail}（首次使用需等待，通道可继续运行）"
                 self._append_log(message)
-                show_toast(message, ms=3500)
             self._model_loading_names = names
             self._progress.setVisible(True)
             self._progress.setRange(0, 0)
-            self._status_label.setText(f"状态：正在准备 {'、'.join(names)}")
+            self._status_label.setText(f"正在准备 {'、'.join(names)}")
             return
 
         if self._model_loading_names:
-            self._append_log(f"模型已就绪：{'、'.join(self._model_loading_names)}")
+            self._append_log(f"模型加载结束：{'、'.join(self._model_loading_names)}")
             self._progress.setRange(0, 100)
             self._progress.setValue(100)
             self._progress.setVisible(False)
@@ -4474,8 +4984,11 @@ class MainWindow(QMainWindow):
         self._model_loading_names = ()
 
     def _restore_status_label(self) -> None:
-        running = self._pipeline is not None and bool(self._pipeline.active_channels())
-        self._status_label.setText("状态：运行中" if running else "状态：空闲")
+        active = self._pipeline.active_channels() if self._pipeline else []
+        labels = {Direction.INBOUND: "游戏字幕", Direction.OUTBOUND: "麦克风"}
+        self._status_label.setText(
+            " · ".join(labels[d] for d in active) + "运行中" if active else "空闲"
+        )
 
     def _on_status_changed(self, status: str) -> None:
         mapping = {
@@ -4485,18 +4998,35 @@ class MainWindow(QMainWindow):
             "stopped": "已停止",
         }
         label = mapping.get(status, status)
-        self._status_label.setText(f"状态：{label}")
-        side = getattr(self, "_side_status", None)
-        if side is not None:
-            side.setText(f"状态：{label}")
+        self._status_label.setText(label)
         if status == "running":
-            self._badge.setText("Running")
+            self._restore_status_label()
             self._progress.setRange(0, 100)
             self._progress.setValue(100)
-        elif status == "stopped":
-            self._badge.setText("Idle")
+
+    def _accepts_subtitles(self, direction: Direction) -> bool:
+        channel = "mic" if direction == Direction.OUTBOUND else "game"
+        return (
+            not self._closing
+            and self._pipeline is not None
+            and channel not in self._channel_busy
+            and self._pipeline.is_channel_active(direction)
+        )
+
+    def _on_subtitle_cancelled(self, direction: Direction) -> None:
+        if not self._accepts_subtitles(direction) or self.sender() not in (None, self._pipeline):
+            return
+        self._clear_channel_preview(direction)
+        overlay = self._overlays.get(direction)
+        if overlay is not None:
+            overlay.clear_draft(direction)
 
     def _on_subtitle_ready(self, entry: SubtitleEntry) -> None:
+        if not self._accepts_subtitles(entry.direction) or self.sender() not in (
+            None,
+            self._pipeline,
+        ):
+            return
         if entry.direction == Direction.OUTBOUND:
             self._set_preview(self._mic_preview, entry.original_text, entry.translated_text)
             show = self._chk_show_mic.isChecked()
@@ -4510,8 +5040,11 @@ class MainWindow(QMainWindow):
             show = self._chk_show_game.isChecked()
 
         if not show:
-            # Hide overlay for this direction if present
-            self._drop_overlay(entry.direction)
+            # A hidden channel may have an empty positioning frame. Leave it
+            # interactive without exposing the incoming caption or saving it.
+            overlay = self._overlays.get(entry.direction)
+            if overlay is not None and overlay.is_locked():
+                self._drop_overlay(entry.direction)
             return
         overlay = self._ensure_overlay(entry.direction)
         overlay.set_text(
@@ -4522,6 +5055,9 @@ class MainWindow(QMainWindow):
         )
 
     def _on_dota_coach_hotkey(self) -> None:
+        if offline.enabled():
+            show_toast("离线模式已停用 Dota 教练")
+            return
         if not self._chk_dota_coach.isChecked():
             show_toast("Dota 教练未启用 — 请在设置里勾选", ms=1800)
             self._append_log("Dota 教练未启用")
@@ -4560,10 +5096,11 @@ class MainWindow(QMainWindow):
     def _send_dota_coach(self, text: str) -> None:
         url = self._txt_dota_url.text().strip() or DEFAULT_COACH_URL
         mode = self._cmb_dota_mode.currentData() or "normal"
-        show_toast(f"已发送教练：{text[:28]}{'…' if len(text) > 28 else ''}", ms=1600)
-        self._append_log(f"Dota 教练提问：{text}")
+        self._append_log("Dota 教练请求")
         ok = self._dota_bridge.ask(text, url=url, mode=str(mode), source="voice")
-        if not ok:
+        if ok:
+            show_toast("正在请求教练…", ms=1600)
+        else:
             show_toast("发送失败（忙碌或空文本）", ms=1600)
 
     def _on_dota_coach_finished(self, ok: bool, question: str, payload: str) -> None:
@@ -4584,6 +5121,8 @@ class MainWindow(QMainWindow):
         channel: Literal["mic", "game"] = (
             "mic" if direction_value == Direction.OUTBOUND.value else "game"
         )
+        if channel == "game" and self._config.capture_backend == "application":
+            self._cmb_application.setCurrentIndex(0)
         self._on_error(message)
         self._stop_one_channel(channel)
 
@@ -4784,9 +5323,6 @@ class MainWindow(QMainWindow):
         if index == self._cmb_music_track.currentIndex() and self._music.is_playing:
             return
         self._load_music_index(index, autoplay=True)
-        show_toast(
-            self._music_tracks[index].stem if 0 <= index < len(self._music_tracks) else "切歌"
-        )
 
     def _music_step(self, delta: int) -> None:
         if not self._music_tracks:
@@ -4796,7 +5332,6 @@ class MainWindow(QMainWindow):
             idx = 0
         nxt = (idx + delta) % len(self._music_tracks)
         self._load_music_index(nxt, autoplay=True)
-        show_toast(self._music_tracks[nxt].stem)
 
     def _on_music_volume(self, value: int) -> None:
         self._music.set_volume(value / 100.0)
@@ -4819,18 +5354,22 @@ class MainWindow(QMainWindow):
         game_capture_on = self._pipeline is not None and self._pipeline.is_channel_active(
             Direction.INBOUND
         )
-        if game_capture_on and shares_physical_output_path(
-            output_name=out_name,
-            output_device=out,
-            loopback_name=self._cmb_loopback.currentText(),
-            loopback_device=self._cmb_loopback.currentData(),
+        if (
+            game_capture_on
+            and self._config.capture_backend != "application"
+            and shares_physical_output_path(
+                output_name=out_name,
+                output_device=out,
+                loopback_name=self._cmb_loopback.currentText(),
+                loopback_device=self._cmb_loopback.currentData(),
+            )
         ):
             QMessageBox.critical(
                 self,
                 "音乐回灌风险",
                 "音乐输出与游戏字幕捕获共用同一虚拟线或扬声器 Loopback，"
                 "会被再次识别。\n\n"
-                "请把游戏捕获改成「免驱动（排除本应用）」或把音乐输出到另一只设备。",
+                "请把游戏捕获改成「指定应用」并选择游戏，或将音乐输出到其他设备。",
             )
             return False
         self._music.set_device(out)
@@ -4942,12 +5481,14 @@ class MainWindow(QMainWindow):
         if self._music.is_playing:
             self._music.pause()
             self._append_log("音乐已暂停")
-            show_toast("音乐已暂停")
+            if not self.isActiveWindow():
+                show_toast("音乐已暂停")
         elif self._music.is_loaded:
             try:
                 self._music.resume()
                 self._show_music_sidebar()
                 self._append_log("音乐继续播放")
+                show_toast("音乐分享中")
             except Exception as exc:
                 QMessageBox.warning(self, "播放失败", str(exc))
 
@@ -4975,6 +5516,10 @@ class MainWindow(QMainWindow):
 
     @override
     def closeEvent(self, event: QCloseEvent | None) -> None:
+        if self._setup_dialog is not None:
+            self._setup_dialog.reject()
+        if self._mic_control is not None:
+            self._mute_mic()
         if self._is_dirty():
             choice = self._ask_unsaved("关闭窗口")
             if choice == "cancel":
@@ -4996,6 +5541,7 @@ class MainWindow(QMainWindow):
         self._phrase_translator.close()
         if self._phrase_overlay is not None:
             self._phrase_overlay.close()
+        self._disarm_mic()
         self._music_hold_timer.stop()
         self._music_hold.stop()
         with contextlib.suppress(Exception):
@@ -5003,6 +5549,11 @@ class MainWindow(QMainWindow):
         self._music_load_cancel.set()
         if self._music_load_future is not None:
             self._music_load_future.cancel()
+        for row in self._model_rows:
+            row.invalidate()
+        self._model_actions.shutdown()
+        self._profiles.cancel()
+        self._model_checks.shutdown(wait=False, cancel_futures=True)
         self._music_loader.shutdown(wait=False, cancel_futures=True)
         self._music_load_generation += 1
         self._hide_music_sidebar()

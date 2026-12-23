@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 
-from PyQt6.QtCore import QLibraryInfo, QLocale, QTranslator
+from PyQt6.QtCore import QEvent, QLibraryInfo, QLocale, QTranslator
 from PyQt6.QtGui import QIcon
 from PyQt6.QtWidgets import QApplication
 
@@ -32,6 +32,10 @@ def _install_qt_translations(app: QApplication) -> None:
 
 
 def main() -> int:
+    from src.utils import offline
+
+    if "--offline" in sys.argv:
+        offline.enable()
     app = QApplication(sys.argv)
     app.setApplicationName("声渡 SoundFerry")
     app.setOrganizationName("SoundFerry")
@@ -43,15 +47,25 @@ def main() -> int:
         icon = QIcon(icon_path)
         app.setWindowIcon(icon)
 
+    from src.utils.config_manager import is_first_launch
+
+    first_launch = is_first_launch()
     window = MainWindow()
     window.show()
     try:
+        if first_launch:
+            window.open_quick_setup(first_run=True)
         return app.exec()
     except KeyboardInterrupt:
         # Ctrl+C from a development terminal can arrive while Qt is executing
         # any Python callback. Exit cleanly instead of blaming that callback.
         app.quit()
         return 130
+    finally:
+        # Tear down the window's QObject tree while QApplication still exists.
+        # The event loop has stopped, so a bare deleteLater() would never run.
+        window.deleteLater()
+        app.sendPostedEvents(window, QEvent.Type.DeferredDelete)
 
 
 if __name__ == "__main__":

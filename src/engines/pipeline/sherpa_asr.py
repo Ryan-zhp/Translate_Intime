@@ -13,6 +13,7 @@ sherpa-onnx 是下一代 Kaldi 团队 (k2-fsa) 的 ONNX 流式语音识别运行
 from __future__ import annotations
 
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,27 +21,42 @@ from typing import Any
 
 import numpy as np
 
-from src.engines.pipeline.model_manifests import SHERPA_ASR
+from src.engines.pipeline.model_catalog import XASR, ZIPFORMER_EN, ZIPFORMER_ZH_EN
+from src.engines.pipeline.model_manifests import SHERPA_ASR, XASR_RELEASE
 from src.utils.logger import logger
-from src.utils.model_fetch import RepoManifest
+from src.utils.model_fetch import ReleaseManifest, RepoManifest
 from src.utils.resource_paths import model_resource_root
 
 _LOG_INTERVAL_SEC = 30.0
 # Silence fed after each streaming utterance (sherpa-onnx examples use 0.66 s).
 _STREAMING_TAIL_PADDING = np.zeros(int(0.66 * 16000), dtype=np.float32)
+# X-ASR can drop the final syllable with the Zipformer flush. Feed zeros in
+# memory rather than waiting for another microphone chunk or changing VAD.
+_XASR_TAIL_PADDING = np.zeros(16000, dtype=np.float32)
 
 
-def _manifest(model_id: str) -> RepoManifest:
-    return SHERPA_ASR[model_id]
+def _manifest(model_id: str) -> RepoManifest | ReleaseManifest:
+    return XASR_RELEASE if model_id == XASR else SHERPA_ASR[model_id]
 
 
 # ---- 流式模型注册表 -------------------------------------------------------
-# 每个模型对应一个 HuggingFace 仓库, 内含:
+# 模型按固定文件清单下载，包含:
 #   encoder / decoder / joiner / tokens 四个文件
 # 优先使用 int8 量化版, 体积减半且识别精度基本无损.
-# sherpa-onnx 流式 Transducer 模型支持在线增量识别, 延迟通常 <200ms.
+# 流式模型的分块长度不是端到端字幕延迟。
 
 _MODEL_REGISTRY: dict[str, dict[str, Any]] = {
+    XASR: {
+        "title": "X-ASR 中英流式 · 带标点",
+        "lang": "bilingual",
+        "files": {
+            "encoder": "encoder.int8.onnx",
+            "decoder": "decoder.onnx",
+            "joiner": "joiner.int8.onnx",
+            "tokens": "tokens.txt",
+            "bpe": "bpe.model",
+        },
+    },
     # 中英双语流式 Zipformer (覆盖中英混说场景)
     "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20": {
         "title": "Zipformer 中英双语 流式",
@@ -101,11 +117,24 @@ _OFFLINE_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
 
 # 语言 → 模型 id 的自动映射 (model_id="auto" 时使用, 仅流式)
 _LANG_MODEL_MAP: dict[str, str] = {
-    "en": "sherpa-onnx-streaming-zipformer-en-2023-06-26",
-    "zh": "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+    "en": ZIPFORMER_EN,
+    "zh": ZIPFORMER_ZH_EN,
 }
 # 需要预加载的语言 (流式模型)
 _PRELOAD_LANGS = ("zh", "en")
+
+
+def _export_bpe_vocab(model: Path, dest: Path) -> None:
+    # The native vocabulary parser requires text and can exit on binary protobuf input.
+    import sentencepiece as spm
+
+    pieces = spm.SentencePieceProcessor(model_file=str(model))
+    with dest.open("w", encoding="utf-8", newline="\n") as stream:
+        for i in range(pieces.get_piece_size()):
+            piece = pieces.id_to_piece(i)
+            if not piece or any(c.isspace() for c in piece):
+                raise ValueError("无效的热词词表")
+            stream.write(f"{piece} {pieces.get_score(i)}\n")
 
 
 def model_slug(model_id: str) -> str:
@@ -241,6 +270,27 @@ _SHORT_UTTERANCES = frozenset(
 )  # fmt: skip
 
 
+_NON_SPEECH_TAG = re.compile(r"<\|(?:BGM|Music|Noise|Laughter|Applause|Cough|Sneeze)\|>", re.I)
+_SHORT_CALLOUT = re.compile(
+    r"(?:no|left|up|down|mid|rush|hold|fire|ammo|bomb|ct|ak|awp|[0-9]{1,3}|"
+    r"one|two|four|five|six|ten|[左右上下停撤别不一二三四五六七八九十])[.!?。！？]?",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _audible_callout(text: str, samples: np.ndarray) -> bool:
+    # Keep the noise filter for isolated tokens unless four consecutive 20 ms
+    # windows contain signal. A single click or digital silence is insufficient.
+    if not _SHORT_CALLOUT.fullmatch(text):
+        return False
+    frames = samples.size // 320
+    if frames < 4:
+        return False
+    blocks = samples[: frames * 320].reshape(frames, 320)
+    active = np.mean(blocks * blocks, axis=1) >= 0.003**2
+    return bool(np.any(active[:-3] & active[1:-2] & active[2:-1] & active[3:]))
+
+
 def _is_meaningless_output(text: str) -> bool:
     """判断 ASR 输出是否无意义 (纯标点 / 单字符 / 孤立短词).
 
@@ -279,6 +329,9 @@ class SherpaOnnxAsr:
     - 复用 onnxruntime, 无 PyTorch / TensorFlow 依赖
     """
 
+    # Each recognize() creates a fresh stream with identical final padding.
+    reusable_preview = True
+
     def __init__(
         self,
         *,
@@ -300,7 +353,6 @@ class SherpaOnnxAsr:
         # 注意: 仅流式 Transducer 模型支持热词, SenseVoice 等离线模型不支持.
         self._hotwords = [w.strip() for w in (hotwords or []) if w and w.strip()]
         self._hotwords_score = float(hotwords_score)
-        self._hotwords_file: Path | None = None
 
         # 按语言维护 recognizer 状态
         # lang_key → recognizer (OnlineRecognizer / OfflineRecognizer 实例)
@@ -441,10 +493,11 @@ class SherpaOnnxAsr:
                 )
             text = (text or "").strip()
             # SenseVoice: 过滤事件标签 + 裁剪尾部幻听语气词
-            if text:
-                text = _clean_sensevoice_output(text)
-            # 过滤纯标点/单字符噪点输出 (如 "." "F." "No.")
-            if _is_meaningless_output(text):
+            raw_text = text
+            text = _clean_sensevoice_output(raw_text)
+            if _is_meaningless_output(text) and (
+                _NON_SPEECH_TAG.search(raw_text) or not _audible_callout(text, samples)
+            ):
                 return None
             return text or None
 
@@ -453,7 +506,9 @@ class SherpaOnnxAsr:
         # emits a frame once it has seen its right context, so the last words
         # stay undecoded ("beautiful" → "beauti", or dropped) unless silence is
         # fed after the speech before marking the input finished.
-        stream.accept_waveform(16000, _STREAMING_TAIL_PADDING)
+        model_id = self._model_id_for_lang_key(lang_key)
+        tail = _XASR_TAIL_PADDING if model_id == XASR else _STREAMING_TAIL_PADDING
+        stream.accept_waveform(16000, tail)
         stream.input_finished()
         while recognizer.is_ready(stream):
             recognizer.decode_stream(stream)
@@ -467,7 +522,7 @@ class SherpaOnnxAsr:
             )
         text = (text or "").strip()
         # 英文流式 Zipformer (LibriSpeech 训练) 输出全大写, 做大小写后处理
-        if text and lang_key == "en":
+        if text and model_id == ZIPFORMER_EN:
             text = _recase_english(text)
         return text or None
 
@@ -548,10 +603,7 @@ class SherpaOnnxAsr:
             return True, None
 
         # ---- 流式模型 (OnlineRecognizer Transducer) ----
-        hotwords_file = self._ensure_hotwords_file()
-        use_hotwords = hotwords_file is not None
-        decoding_method = "modified_beam_search" if use_hotwords else "greedy_search"
-
+        decoding_method = "modified_beam_search" if self._hotwords else "greedy_search"
         try:
             files = info["files"]
             kwargs: dict[str, Any] = {
@@ -566,10 +618,25 @@ class SherpaOnnxAsr:
                 "enable_endpoint_detection": False,
                 "provider": provider,
             }
-            if use_hotwords:
-                kwargs["hotwords_file"] = str(hotwords_file)
-                kwargs["hotwords_score"] = self._hotwords_score
-            recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
+            if self._hotwords:
+                # Sherpa reads both files during construction. Do not retain user terms on disk.
+                with tempfile.TemporaryDirectory(prefix="soundferry-asr-") as temp:
+                    words = self._hotwords
+                    if "bpe" in files:
+                        # X-ASR uses word-initial pieces (▁上, ▁海), not raw CJK tokens.
+                        words = [re.sub(r"([\u3400-\u9fff])", r" \1 ", word) for word in words]
+                        words = [" ".join(word.split()) for word in words]
+                        vocab = Path(temp) / "bpe.vocab"
+                        _export_bpe_vocab(cache_dir / files["bpe"], vocab)
+                        kwargs["modeling_unit"] = "bpe"
+                        kwargs["bpe_vocab"] = str(vocab)
+                    hotwords = Path(temp) / "hotwords.txt"
+                    hotwords.write_text("\n".join(words) + "\n", encoding="utf-8")
+                    kwargs["hotwords_file"] = str(hotwords)
+                    kwargs["hotwords_score"] = self._hotwords_score
+                    recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
+            else:
+                recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
             logger.info(
                 f"sherpa-onnx ASR provider={provider} decoding={decoding_method} "
                 f"hotwords={len(self._hotwords)} ({lang_key})"
@@ -580,29 +647,6 @@ class SherpaOnnxAsr:
         with self._lock:
             self._recognizers[lang_key] = recognizer
         return True, None
-
-    def _ensure_hotwords_file(self) -> Path | None:
-        """把热词列表写入临时文件, 供 OnlineRecognizer 加载.
-
-        sherpa-onnx 要求 hotwords_file 每行一个热词.
-        无热词时返回 None, 调用方改用 greedy_search.
-        """
-        if not self._hotwords:
-            return None
-        if self._hotwords_file is not None and self._hotwords_file.exists():
-            return self._hotwords_file
-        import tempfile
-
-        fd, name = tempfile.mkstemp(suffix=".txt", prefix="sherpa_hotwords_")
-        try:
-            with __import__("os").fdopen(fd, "w", encoding="utf-8") as f:
-                for w in self._hotwords:
-                    f.write(w + "\n")
-        except Exception as exc:
-            logger.warning(f"写入热词文件失败: {exc}")
-            return None
-        self._hotwords_file = Path(name)
-        return self._hotwords_file
 
     def _resolve_provider(self) -> str:
         """根据 preference 返回 sherpa-onnx provider ('cpu' 或 'cuda')."""

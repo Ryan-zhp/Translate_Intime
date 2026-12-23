@@ -281,6 +281,8 @@ def resolve_capture_backend(
     devices: list[dict[str, Any]] | None = None,
 ) -> Any | None:
     """Pick loopback device id from capture_backend + optional configured id."""
+    if backend == "application":
+        return None  # Application targets must never resolve to endpoint identifiers.
     if configured is not None and configured != "":
         if str(configured).startswith("wasapi_proc_exclude:"):
             configured = None  # migrate the legacy fake process-exclude selection

@@ -47,7 +47,7 @@ TTS_BACKENDS: tuple[TtsEngineId, ...] = (
 _CHOICE_FIELDS: dict[str, tuple[frozenset[str], str]] = {
     "vad_sensitivity": (frozenset({"low", "medium", "high"}), "medium"),
     "quality_preset": (frozenset({"quality", "balanced", "saver", "turbo"}), "balanced"),
-    "capture_backend": (frozenset({"auto", "loopback"}), "auto"),
+    "capture_backend": (frozenset({"auto", "loopback", "application"}), "auto"),
     "dota_coach_mode": (frozenset({"normal", "turbo"}), "normal"),
     "economy_tts_backend": (frozenset(TTS_BACKENDS), "kokoro"),
     "model_mirror": (frozenset({"china", "global"}), "china"),
@@ -90,6 +90,7 @@ def normalize_theme_key(value: object) -> ThemeKey:
 
 class HotkeyConfig(BaseModel):
     enabled: bool = True
+    mute_mic: str = "<ctrl>+<alt>+u"
     toggle_mic: str = "<ctrl>+<alt>+m"
     toggle_game: str = "<ctrl>+<alt>+g"
     stop_all: str = "<ctrl>+<alt>+s"
@@ -211,6 +212,7 @@ class AppConfigModel(BaseModel):
     subtitle_follow_theme: bool = True
     log_dir: str = "logs"
     debug_mode: bool = False
+    offline_on_start: bool = False
     transcript_logging_enabled: bool = True
     transcript_retention_days: int = Field(default=30, ge=1, le=3650)
     subtitle_window_positions: dict[str, tuple[int, int, int, int]] = Field(default_factory=dict)
@@ -219,6 +221,10 @@ class AppConfigModel(BaseModel):
     enable_game: bool = True
     show_mic_subtitle: bool = True
     show_game_subtitle: bool = True
+    mic_mode: Literal["continuous", "hold", "direct"] = "continuous"
+    mic_hold_key: str = "<f10>"
+    monitor_device: int | str | None = None
+    monitor_device_name: str = ""
     play_mic_voice: bool = False
     play_game_voice: bool = False
     input_device: int | str | None = None
@@ -249,7 +255,9 @@ class AppConfigModel(BaseModel):
     economy_asr_mic_model: str = DEFAULT_MIC_ASR_MODEL
     economy_asr_game_model: str = DEFAULT_GAME_ASR_MODEL
     economy_mt_backend: Literal["auto", "nllb", "argos", "mymemory", "llm", "hymt"] = "nllb"
-    economy_hymt_model: Literal["hy-mt2-1.8b", "hy-mt2-7b"] = "hy-mt2-1.8b"
+    economy_hymt_model: Literal["hy-mt3-1.8b", "hy-mt3-7b", "hy-mt2-1.8b", "hy-mt2-7b"] = (
+        "hy-mt3-1.8b"
+    )
     # OpenAI-compatible chat endpoint for economy_mt_backend="llm"
     economy_llm_base_url: str = ""
     economy_llm_model: str = ""
@@ -262,7 +270,7 @@ class AppConfigModel(BaseModel):
     economy_tts_device: Literal["", "auto", "cpu", "cuda"] = ""
     economy_tts_backend: TtsEngineId = "kokoro"
     economy_nllb_model: str = "JustFrederik/nllb-200-distilled-600M-ct2-int8"
-    economy_offline_setup_done: bool = False  # first-run offline model dialog completed
+    economy_offline_setup_done: bool = False  # legacy first-run dialog flag; kept for compatibility
     # Where local models are stored; empty uses the default per-user location.
     model_dir: str = ""
     # china: ModelScope / domestic mirrors first; global: Hugging Face / GitHub first.
@@ -304,15 +312,16 @@ class AppConfigModel(BaseModel):
 
     hotwords: list[str] = Field(default_factory=list)
     glossary: dict[str, str] = Field(default_factory=dict)
-    subtitle_history_lines: int = Field(default=2, ge=0, le=40)
-    show_original_in_overlay: bool = True
+    subtitle_history_lines: int = Field(default=0, ge=0, le=40)
+    show_original_in_overlay: bool = False
     # One window for both channels, each caption tagged with its speaker
     subtitle_merged: bool = True
     # Locked overlays fade out after a few seconds without speech
     subtitle_auto_hide: bool = True
+    # Legacy data only; interactive adjustment never survives a restart.
     overlay_locked: dict[str, bool] = Field(default_factory=dict)
     theme_mode: ThemeKey = "system"
-    status_panel_visible: bool = True
+    status_panel_visible: bool = False
     hotkeys: HotkeyConfig = Field(default_factory=HotkeyConfig)
     quick_phrases: QuickPhraseSettings = Field(default_factory=QuickPhraseSettings)
 

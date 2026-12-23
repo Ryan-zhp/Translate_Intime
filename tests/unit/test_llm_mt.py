@@ -241,3 +241,37 @@ def test_hymt_model_choice_drives_primary_and_source(tmp_path) -> None:
     source = hymt_source("hy-mt2-7b")
     assert "Hy-MT2-7B-GGUF" in source.origin
     assert source.size_mb == 4625
+
+
+def test_hymt_versions_use_matching_paths_and_pinned_weights(tmp_path, monkeypatch):
+    from src.engines.pipeline.llm_mt import HYMT_MODELS
+    from src.engines.pipeline.model_sources import hymt_source
+
+    monkeypatch.setenv("SOUNDFERRY_RESOURCE_DIR", str(tmp_path))
+    assert AppConfigModel().economy_mt_backend == "nllb"
+    assert AppConfigModel().economy_hymt_model == "hy-mt3-1.8b"
+    assert len(HYMT_MODELS) == 4
+    for model in HYMT_MODELS:
+        cfg = AppConfigModel(
+            economy_mt_backend="hymt", economy_hymt_model=model.id, economy_mt_cache_size=0
+        )
+        _, mt, _ = build_economy_backends(cfg)
+        source = hymt_source(model.id)
+        assert mt._primary.model_path == source.path / model.filename
+        assert source.path.name == model.id.rsplit("-", 1)[0]
+        assert source.manifest.files[0].path == model.filename
+        assert source.size_mb == model.size_mb
+        assert model.preview == model.id.endswith("1.8b")
+
+
+def test_hymt_rejects_truncated_existing_files_before_native_load(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    load = Mock()
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(Llama=load))
+    mt = HyMtLocal(model_dir=tmp_path, auto_download=False)
+    mt.model_path.write_bytes(b"incomplete")
+    assert not mt._load()
+    load.assert_not_called()

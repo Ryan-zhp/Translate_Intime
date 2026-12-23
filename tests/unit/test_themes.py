@@ -61,7 +61,10 @@ def test_default_config_follows_system_and_theme_overlay() -> None:
     cfg = AppConfigModel()
     assert cfg.theme_mode == "system"
     assert cfg.subtitle_follow_theme is True
-    assert cfg.status_panel_visible is True
+    assert cfg.status_panel_visible is False
+    assert (
+        AppConfigModel.model_validate({"status_panel_visible": True}).status_panel_visible is True
+    )
 
 
 def test_legacy_custom_subtitle_colors_disable_follow_theme() -> None:

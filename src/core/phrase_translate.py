@@ -93,6 +93,11 @@ class PhraseTranslator:
         self._queue.put(req)
         return True
 
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return bool(self._pending)
+
     def is_pending(self, phrase_id: str) -> bool:
         with self._lock:
             return any(pid == phrase_id for pid, _ in self._pending)

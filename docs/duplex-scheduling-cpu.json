@@ -1,0 +1,223 @@
+{
+  "setup": {
+    "date": "2026-12-23",
+    "platform": "Linux i7-8700 CPU Python 3.12.13",
+    "omp_num_threads": 4,
+    "openblas_num_threads": 1,
+    "pythonhashseed": 0,
+    "input": "MeloTTS paired synthetic",
+    "tail_ms": 3000,
+    "continuous": false,
+    "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+    "engine_sha256": {
+      "before": "df27187982c1e08a2a4b0990516a70ed95096a48787df472c6b007fe133fd5ed",
+      "after": "8ccc36b1e2f6c93c0e96e5628dc75e1fd00d005d6db790d5c964d938956a835c"
+    },
+    "benchmark_realtime_sha256": "e5aba2375a7d95c3c2530984b92408ccb1a91a86cc6638bbebdfffd326b06c42",
+    "silero_sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+    "channels": {
+      "en": {
+        "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+        "sent_ms": 23820,
+        "windows": 10,
+        "gate_closed": 0
+      },
+      "zh": {
+        "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+        "sent_ms": 21540,
+        "windows": 10,
+        "gate_closed": 0
+      }
+    }
+  },
+  "before": {
+    "qwen-06": {
+      "wall_s": 45.65,
+      "cpu_s": 136.81,
+      "max_sampled_rss_mib": 4909.3,
+      "late_frames": 0,
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "qwen3-asr-0.6b",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "channels": {
+        "en": {
+          "final_callbacks": 8,
+          "first_source_ms_p50": 2142,
+          "first_translation_ms_p50": 2469,
+          "last_final_ms_p50": 4206,
+          "after_wav_ms_p50": 2645,
+          "no_final": 2,
+          "checks_passed": 5
+        },
+        "zh": {
+          "final_callbacks": 9,
+          "first_source_ms_p50": 772,
+          "first_translation_ms_p50": 1088,
+          "last_final_ms_p50": 2866,
+          "after_wav_ms_p50": 1670,
+          "no_final": 1,
+          "checks_passed": 5
+        }
+      }
+    },
+    "sensevoice": {
+      "wall_s": 45.65,
+      "cpu_s": 60.78,
+      "max_sampled_rss_mib": 1824.7,
+      "late_frames": 0,
+      "asr": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      "asr_by_language": {
+        "en": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "channels": {
+        "en": {
+          "final_callbacks": 10,
+          "first_source_ms_p50": 914,
+          "first_translation_ms_p50": 1242,
+          "last_final_ms_p50": 3126,
+          "after_wav_ms_p50": 1390,
+          "no_final": 0,
+          "checks_passed": 4
+        },
+        "zh": {
+          "final_callbacks": 10,
+          "first_source_ms_p50": 1166,
+          "first_translation_ms_p50": 1573,
+          "last_final_ms_p50": 2803,
+          "after_wav_ms_p50": 1450,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      }
+    },
+    "turbo": {
+      "wall_s": 45.65,
+      "cpu_s": 170.74,
+      "max_sampled_rss_mib": 3803.8,
+      "late_frames": 0,
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "faster-whisper-large-v3-turbo",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "channels": {
+        "en": {
+          "final_callbacks": 0,
+          "first_source_ms_p50": null,
+          "first_translation_ms_p50": null,
+          "last_final_ms_p50": null,
+          "after_wav_ms_p50": null,
+          "no_final": 10,
+          "checks_passed": 0
+        },
+        "zh": {
+          "final_callbacks": 4,
+          "first_source_ms_p50": 2184,
+          "first_translation_ms_p50": 3126,
+          "last_final_ms_p50": 3142,
+          "after_wav_ms_p50": 1981,
+          "no_final": 6,
+          "checks_passed": 2
+        }
+      }
+    }
+  },
+  "after": {
+    "qwen-06": {
+      "wall_s": 45.65,
+      "cpu_s": 162.48,
+      "max_sampled_rss_mib": 4892.6,
+      "late_frames": 0,
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "qwen3-asr-0.6b",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "channels": {
+        "en": {
+          "final_callbacks": 9,
+          "first_source_ms_p50": 1819,
+          "first_translation_ms_p50": 2077,
+          "last_final_ms_p50": 4362,
+          "after_wav_ms_p50": 2719,
+          "no_final": 1,
+          "checks_passed": 5
+        },
+        "zh": {
+          "final_callbacks": 10,
+          "first_source_ms_p50": 818,
+          "first_translation_ms_p50": 1432,
+          "last_final_ms_p50": 2916,
+          "after_wav_ms_p50": 1496,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      }
+    },
+    "sensevoice": {
+      "wall_s": 45.65,
+      "cpu_s": 54.57,
+      "max_sampled_rss_mib": 1818.1,
+      "late_frames": 0,
+      "asr": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      "asr_by_language": {
+        "en": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "channels": {
+        "en": {
+          "final_callbacks": 10,
+          "first_source_ms_p50": 1335,
+          "first_translation_ms_p50": 1658,
+          "last_final_ms_p50": 3193,
+          "after_wav_ms_p50": 1506,
+          "no_final": 0,
+          "checks_passed": 4
+        },
+        "zh": {
+          "final_callbacks": 10,
+          "first_source_ms_p50": 937,
+          "first_translation_ms_p50": 1326,
+          "last_final_ms_p50": 2625,
+          "after_wav_ms_p50": 1303,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      }
+    },
+    "turbo": {
+      "wall_s": 45.67,
+      "cpu_s": 194.53,
+      "max_sampled_rss_mib": 3823.7,
+      "late_frames": 0,
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "faster-whisper-large-v3-turbo",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "channels": {
+        "en": {
+          "final_callbacks": 0,
+          "first_source_ms_p50": null,
+          "first_translation_ms_p50": null,
+          "last_final_ms_p50": null,
+          "after_wav_ms_p50": null,
+          "no_final": 10,
+          "checks_passed": 0
+        },
+        "zh": {
+          "final_callbacks": 10,
+          "first_source_ms_p50": 858,
+          "first_translation_ms_p50": 1283,
+          "last_final_ms_p50": 2975,
+          "after_wav_ms_p50": 1535,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      }
+    }
+  }
+}

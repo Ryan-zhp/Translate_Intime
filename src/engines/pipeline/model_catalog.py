@@ -1,9 +1,55 @@
-"""Central catalog of offline MT/TTS model options for economy mode."""
+"""Central catalog of offline ASR/MT/TTS model options for economy mode."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+from src.models.enums import Direction
+
+if TYPE_CHECKING:
+    from src.models.config import AppConfigModel
+
+
+XASR = "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-punct-int8-2026-06-05"
+ZIPFORMER_EN = "sherpa-onnx-streaming-zipformer-en-2023-06-26"
+ZIPFORMER_ZH_EN = "sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20"
+SENSEVOICE = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+
+
+def supports_asr_language(model_id: str, language: str) -> bool:
+    """Only constrain known language-specific recognizers, not legacy custom ids."""
+    lang = language[:2].lower()
+    if model_id == ZIPFORMER_EN:
+        return lang == "en"
+    if model_id in {ZIPFORMER_ZH_EN, XASR}:
+        return lang in {"en", "zh"}
+    return True
+
+
+def asr_language_problem(config: AppConfigModel, direction: Direction) -> str:
+    outbound = direction == Direction.OUTBOUND
+    language = config.source_language if outbound else config.target_language
+    model = channel_asr_model(config, direction)
+    if supports_asr_language(model, language):
+        return ""
+    channel = "麦克风" if outbound else "游戏/视频"
+    return f"{channel}识别模型不支持当前输入语言，请在「本地模型」改选自动或多语言模型。"
+
+
+def resolve_asr_model(selection: str, language: str) -> str:
+    """Resolve the input language of one channel, without changing the saved choice."""
+    if selection != "auto":
+        return selection
+    return {"en": ZIPFORMER_EN, "zh": ZIPFORMER_ZH_EN, "ja": SENSEVOICE, "ko": SENSEVOICE}.get(
+        language[:2].lower(), "faster-whisper-medium"
+    )
+
+
+def channel_asr_model(config: AppConfigModel, direction: Direction) -> str:
+    if direction == Direction.OUTBOUND:
+        return resolve_asr_model(config.economy_asr_mic_model, config.source_language)
+    return resolve_asr_model(config.economy_asr_game_model, config.target_language)
 
 
 @dataclass(frozen=True)
@@ -57,7 +103,7 @@ KOKORO_OPTIONS: list[OfflineModelOption] = [
 # 本地 ASR 选项.
 # - 流式 (OnlineRecognizer): id 与 sherpa_asr.py 的 _MODEL_REGISTRY key 一致
 # - 离线 (OfflineRecognizer): id 与 _OFFLINE_MODEL_REGISTRY key 一致
-# "auto" 为智能路由: 英文输入用纯英文模型, 中文输入用双语模型.
+# "auto" 按当前通道的输入语言解析为单个实际模型。
 ASR_OPTIONS: list[OfflineModelOption] = [
     OfflineModelOption(
         id="windows-live-captions",
@@ -70,17 +116,35 @@ ASR_OPTIONS: list[OfflineModelOption] = [
         recommended=True,
     ),
     OfflineModelOption(
+        id=XASR,
+        title="X-ASR 中英流式 · 带标点",
+        role="asr",
+        download_mb=134,
+        ram_mb=0,
+        quality="中英混说",
+        note="160 ms 分块版，支持中英混说和标点；分块长度不是端到端延迟。",
+    ),
+    OfflineModelOption(
+        id="faster-whisper-large-v3-turbo",
+        title="Whisper large-v3 turbo 多语言",
+        role="asr",
+        download_mb=1622,
+        ram_mb=0,
+        quality="多语言语音转写",
+        note="精简解码器，适合多语言对白；仅转写，翻译由所选翻译模型处理。",
+    ),
+    OfflineModelOption(
         id="faster-whisper-medium",
         title="Whisper medium 多语言",
         role="asr",
         download_mb=1530,
         ram_mb=1500,
         quality="优秀，接近辅助字幕，噪声鲁棒",
-        note="跨平台：中英文准确率最高，CPU可跑",
+        note="多语言转写，支持 CPU 推理",
         recommended=False,
     ),
     OfflineModelOption(
-        id="sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        id=SENSEVOICE,
         title="SenseVoice 多语言 离线",
         role="asr",
         download_mb=240,
@@ -93,7 +157,7 @@ ASR_OPTIONS: list[OfflineModelOption] = [
         id="qwen3-asr-0.6b",
         title="Qwen3-ASR 0.6B 多语言",
         role="asr",
-        download_mb=1900,
+        download_mb=1576,
         ram_mb=2500,
         quality="优秀，中文/方言/中英混说强",
         note="需 torch + 新版 transformers；有 NVIDIA GPU 更流畅",
@@ -103,9 +167,9 @@ ASR_OPTIONS: list[OfflineModelOption] = [
         id="qwen3-asr-1.7b",
         title="Qwen3-ASR 1.7B 多语言",
         role="asr",
-        download_mb=4700,
+        download_mb=4088,
         ram_mb=5000,
-        quality="最高中文准确率",
+        quality="多语言与方言识别",
         note="建议 8GB 显存以上的 GPU",
         recommended=False,
     ),
@@ -115,22 +179,22 @@ ASR_OPTIONS: list[OfflineModelOption] = [
         role="asr",
         download_mb=3090,
         ram_mb=3000,
-        quality="最高准确率",
+        quality="完整解码器",
         note="需要 GPU 才能低延迟；CPU 较慢",
         recommended=False,
     ),
     OfflineModelOption(
         id="auto",
-        title="智能路由（英文→英文模型 / 中文→双语模型）",
+        title="自动选择",
         role="asr",
-        download_mb=280,
-        ram_mb=800,
-        quality="英文识别准，中文兼容混说",
-        note="流式低延迟：自动按语言路由",
+        download_mb=0,
+        ram_mb=0,
+        quality="随输入语言选择",
+        note="英语用英文 Zipformer，中文用中英 Zipformer，日语和韩语用 SenseVoice",
         recommended=False,
     ),
     OfflineModelOption(
-        id="sherpa-onnx-streaming-zipformer-bilingual-zh-en-2023-02-20",
+        id=ZIPFORMER_ZH_EN,
         title="Zipformer 中英双语 流式",
         role="asr",
         download_mb=200,
@@ -140,7 +204,7 @@ ASR_OPTIONS: list[OfflineModelOption] = [
         recommended=False,
     ),
     OfflineModelOption(
-        id="sherpa-onnx-streaming-zipformer-en-2023-06-26",
+        id=ZIPFORMER_EN,
         title="Zipformer 纯英文 流式",
         role="asr",
         download_mb=80,
@@ -197,6 +261,8 @@ def format_ram_label(ram_mb: int) -> str:
 
 def format_option_label(opt: OfflineModelOption) -> str:
     """Combo label: title + disk/RAM + optional recommended mark."""
+    if not opt.ram_mb:
+        return f"{opt.title} · {opt.download_mb} MB" if opt.download_mb else opt.title
     ram = format_ram_label(opt.ram_mb)
     label = f"{opt.title}（约{opt.download_mb}MB↓ / {ram}内存）"
     if opt.recommended:

@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.20)
+project(SoundFerryCapture LANGUAGES CXX)
+add_executable(SoundFerryCapture capture.cpp)
+target_compile_features(SoundFerryCapture PRIVATE cxx_std_17)
+target_compile_definitions(SoundFerryCapture PRIVATE UNICODE _UNICODE NOMINMAX _WIN32_WINNT=0x0A00)
+target_link_libraries(SoundFerryCapture PRIVATE ole32 mmdevapi uuid)
+set_target_properties(SoundFerryCapture PROPERTIES RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_CURRENT_SOURCE_DIR}/../build")

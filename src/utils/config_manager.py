@@ -110,6 +110,14 @@ def _config_path() -> Path:
     return path / "config.json"
 
 
+def is_first_launch() -> bool:
+    """Take a snapshot before loading or migrating any user settings."""
+    try:
+        return not _config_path().exists()
+    except OSError:
+        return False
+
+
 def load_config() -> AppConfigModel:
     """Load configuration from disk."""
     config_file = _config_path()

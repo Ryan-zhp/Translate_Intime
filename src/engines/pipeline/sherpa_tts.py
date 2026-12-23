@@ -13,7 +13,7 @@ import httpx
 import numpy as np
 
 from src.engines.pipeline.sentence_split import is_punct_only
-from src.utils import download_progress
+from src.utils import download_progress, offline
 from src.utils.audio_utils import float32_to_pcm16, resample
 from src.utils.file_integrity import matches_sha256
 from src.utils.http_download import DownloadError
@@ -29,7 +29,7 @@ MELO_MODEL = "vits-melo-tts-zh_en"
 _RELEASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models"
 _RULE_FSTS = ("phone.fst", "date.fst", "number.fst")
 _ARCHIVE_SHA256 = {
-    MELO_MODEL: "e58351ed7149f290a54534538badd4077cdbe6fddc964b24d0bee870415d1514",
+    MELO_MODEL: "826530766943389dad1512371db97997f51676922039268178105d79b5db8217",
 }
 
 
@@ -64,6 +64,8 @@ def melo_model_ready(model_dir: Path | None = None) -> bool:
 
 def _download_archive(name: str, root: Path) -> bool:
     """Fetch and unpack ``name``.tar.bz2, trying each GitHub mirror in turn."""
+    if offline.enabled():
+        return False
     archive = root / f"{name}.tar.bz2.part"
     root.mkdir(parents=True, exist_ok=True)
     key = f"tts:{name}"

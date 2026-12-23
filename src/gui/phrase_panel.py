@@ -99,11 +99,7 @@ class PhrasePanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        tip = QLabel(
-            "添加常用语后，在悬浮窗里点一下就会输入到当前聚焦的输入框（例如游戏聊天框）。"
-            "开启翻译时输入的是译文，开启双语则原文和译文各占一行一起输入。"
-            "点击一行即可选中，带 ⏎ 的常用语输入后会自动回车发送。"
-        )
+        tip = QLabel("悬浮窗会向当前输入框写入文字，标有 ⏎ 的短语会直接发送。")
         tip.setWordWrap(True)
         tip.setObjectName("appSubtitle")
         root.addWidget(tip)

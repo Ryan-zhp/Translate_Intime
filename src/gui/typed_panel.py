@@ -48,18 +48,14 @@ class TypedTranslatePanel(QWidget):
         self._bridge = _WorkerBridge(self)
         self._bridge.succeeded.connect(self._on_ok)
         self._bridge.failed.connect(self._on_fail)
-        self._player = QMediaPlayer(self)
-        self._audio = QAudioOutput(self)
-        self._player.setAudioOutput(self._audio)
-        self._player.mediaStatusChanged.connect(self._on_media_status)
+        # Opening the audio device can block even if the user never uses typed TTS.
+        self._player: QMediaPlayer | None = None
+        self._closed = False
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        tip = QLabel(
-            "输入文字 → 翻译 → 合成语音播放。"
-            "同语言会跳过翻译直接播报。文本翻译使用在线轻量接口（非火山同传）。"
-        )
+        tip = QLabel("文本翻译和朗读使用在线服务。同语言仅朗读。")
         tip.setWordWrap(True)
         tip.setObjectName("appSubtitle")
         root.addWidget(tip)
@@ -143,6 +139,8 @@ class TypedTranslatePanel(QWidget):
         threading.Thread(target=worker, daemon=True, name="typed-translate").start()
 
     def _on_ok(self, translated: str, audio: object) -> None:
+        if self._closed:
+            return
         self._busy = False
         self._release_audio()
         self._output.setPlainText(translated)
@@ -151,12 +149,18 @@ class TypedTranslatePanel(QWidget):
         original = self._input.toPlainText().strip()
         self.translated.emit(original, translated or "")
         if isinstance(audio, bytes) and audio:
+            if self._player is None:
+                player = QMediaPlayer(self)
+                output = QAudioOutput(player)
+                output.setVolume(1.0)
+                player.setAudioOutput(output)
+                player.mediaStatusChanged.connect(self._on_media_status)
+                self._player = player
             self._audio_bytes = QByteArray(audio)
             self._audio_buffer = QBuffer(self)
             self._audio_buffer.setData(self._audio_bytes)
             self._audio_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
             self._player.setSourceDevice(self._audio_buffer, QUrl("memory://typed-tts.mp3"))
-            self._audio.setVolume(1.0)
             self._player.play()
             self._btn_stop.setEnabled(True)
 
@@ -168,8 +172,9 @@ class TypedTranslatePanel(QWidget):
             self._release_audio()
 
     def _release_audio(self) -> None:
-        self._player.stop()
-        self._player.setSource(QUrl())
+        if self._player is not None:
+            self._player.stop()
+            self._player.setSource(QUrl())
         if self._audio_buffer is not None:
             self._audio_buffer.close()
             self._audio_buffer.deleteLater()
@@ -179,6 +184,7 @@ class TypedTranslatePanel(QWidget):
 
     def shutdown(self) -> None:
         """Stop playback before the window closes."""
+        self._closed = True
         self._release_audio()
 
     def _on_fail(self, message: str) -> None:

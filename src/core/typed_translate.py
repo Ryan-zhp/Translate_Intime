@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 
+from src.utils import offline
 from src.utils.logger import logger
 
 _EDGE_VOICES = {
@@ -26,6 +27,7 @@ async def translate_text(text: str, source: str, target: str) -> str:
     if source == target:
         return text
 
+    offline.require_online("打字翻译")
     url = "https://api.mymemory.translated.net/get"
     params = {"q": text[:450], "langpair": f"{source}|{target}"}
     try:
@@ -44,6 +46,7 @@ async def translate_text(text: str, source: str, target: str) -> str:
 
 async def synthesize_edge_tts(text: str, language: str) -> bytes:
     """Synthesize speech with edge-tts and keep the MP3 entirely in memory."""
+    offline.require_online("在线朗读")
     try:
         import edge_tts
     except ImportError as exc:

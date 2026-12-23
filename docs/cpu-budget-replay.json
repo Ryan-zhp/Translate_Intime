@@ -1,0 +1,946 @@
+{
+  "setup": {
+    "date": "2026-12-23",
+    "platform": "Linux i7-8700 Python 3.12.13",
+    "cpu_budget": {
+      "asr": 4,
+      "mt": 3
+    },
+    "omp_num_threads": 4,
+    "openblas_num_threads": 1,
+    "pythonhashseed": 0,
+    "audio": "MeloTTS synthetic",
+    "silero_sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+    "continuous_benchmark_sha256": "e73bccb3c214c14aa898ca58e4332869d9d78e36641788f4403e2d66d74c26ae",
+    "failure": {
+      "baseline_initial_continuous_exit_code": 134,
+      "stderr": "terminate called without an active exception",
+      "used_for_comparison": false
+    },
+    "limitations": "Uncontrolled host load; concurrent compilation observed during first paired after run. Compare repeat separately. No real game or GPU."
+  },
+  "before": {
+    "paired": {
+      "qwen-06": {
+        "wall_s": 45.65,
+        "cpu_s": 160.35,
+        "max_sampled_rss_mib": 4929.6,
+        "late_frames": 0,
+        "asr": "mixed",
+        "asr_by_language": {
+          "en": "qwen3-asr-0.6b",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 1915,
+            "first_translation_ms_p50": 2196,
+            "last_final_ms_p50": 4459,
+            "after_wav_ms_p50": 2812,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 845,
+            "first_translation_ms_p50": 1410,
+            "last_final_ms_p50": 2832,
+            "after_wav_ms_p50": 1453,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      },
+      "sensevoice": {
+        "wall_s": 45.65,
+        "cpu_s": 57.03,
+        "max_sampled_rss_mib": 1818.2,
+        "late_frames": 0,
+        "asr": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "asr_by_language": {
+          "en": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 1140,
+            "first_translation_ms_p50": 1420,
+            "last_final_ms_p50": 3191,
+            "after_wav_ms_p50": 1584,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 4
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 1051,
+            "first_translation_ms_p50": 1465,
+            "last_final_ms_p50": 2822,
+            "after_wav_ms_p50": 1357,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      },
+      "turbo": {
+        "wall_s": 45.65,
+        "cpu_s": 203.93,
+        "max_sampled_rss_mib": 3817.3,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "mixed",
+        "asr_by_language": {
+          "en": "faster-whisper-large-v3-turbo",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 0,
+            "first_source_ms_p50": null,
+            "first_translation_ms_p50": null,
+            "last_final_ms_p50": null,
+            "after_wav_ms_p50": null,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 10,
+            "checks_passed": 0
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 936,
+            "first_translation_ms_p50": 1443,
+            "last_final_ms_p50": 3012,
+            "after_wav_ms_p50": 1476,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      }
+    },
+    "continuous": {
+      "wall_s": 203.84,
+      "cpu_s": 1073.3,
+      "max_sampled_rss_mib": 5017.2,
+      "late_frames": 0,
+      "checkpoints": [
+        {
+          "elapsed_s": 30.0,
+          "cpu_s": 148.03,
+          "rss_mib": 4874.9,
+          "channels": {
+            "en": {
+              "finals": 3,
+              "queued": 2,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 11081,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 3,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 16349,
+              "since_final_ms": 691,
+              "max_gap_ms": 12272
+            }
+          }
+        },
+        {
+          "elapsed_s": 60.0,
+          "cpu_s": 325.7,
+          "rss_mib": 4980.6,
+          "channels": {
+            "en": {
+              "finals": 18,
+              "queued": 3,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 135,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 8,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 8141,
+              "since_final_ms": 1458,
+              "max_gap_ms": 12272
+            }
+          }
+        },
+        {
+          "elapsed_s": 90.0,
+          "cpu_s": 470.58,
+          "rss_mib": 4905.3,
+          "channels": {
+            "en": {
+              "finals": 34,
+              "queued": 3,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 2,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 13,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 3390,
+              "since_final_ms": 6651,
+              "max_gap_ms": 12272
+            }
+          }
+        },
+        {
+          "elapsed_s": 120.0,
+          "cpu_s": 665.9,
+          "rss_mib": 4876.1,
+          "channels": {
+            "en": {
+              "finals": 53,
+              "queued": 2,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 1515,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 19,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 5993,
+              "since_final_ms": 2009,
+              "max_gap_ms": 12272
+            }
+          }
+        },
+        {
+          "elapsed_s": 150.0,
+          "cpu_s": 823.14,
+          "rss_mib": 4911.2,
+          "channels": {
+            "en": {
+              "finals": 77,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 2158,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 25,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 2782,
+              "since_final_ms": 258,
+              "max_gap_ms": 12272
+            }
+          }
+        },
+        {
+          "elapsed_s": 180.0,
+          "cpu_s": 968.38,
+          "rss_mib": 4912.8,
+          "channels": {
+            "en": {
+              "finals": 97,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 6828,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 29,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 9271,
+              "since_final_ms": 3091,
+              "max_gap_ms": 12272
+            }
+          }
+        },
+        {
+          "elapsed_s": 203.84,
+          "cpu_s": 1073.3,
+          "rss_mib": 4923.7,
+          "channels": {
+            "en": {
+              "finals": 111,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 1845,
+              "max_gap_ms": 18020
+            },
+            "zh": {
+              "finals": 34,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 2702,
+              "since_final_ms": 3897,
+              "max_gap_ms": 12272
+            }
+          }
+        }
+      ],
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "qwen3-asr-0.6b",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "tail_ms": 3000,
+      "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+      "continuous": true,
+      "cycles": 12,
+      "clips_per_channel": 120,
+      "channels": {
+        "en": {
+          "sha256": "16764108c69aebffe88e601c7c10b2c1260ca6e2b929d8e3137931ec1d5e721f",
+          "sent_ms": 201320,
+          "final_callbacks": 111,
+          "first_source_ms_p50": 1998,
+          "first_translation_ms_p50": 2304,
+          "last_final_ms_p50": 201997,
+          "after_wav_ms_p50": 1158
+        },
+        "zh": {
+          "sha256": "cfe4c242a42281c4ab42877c20cdab06727fc0131ab0d62aca19bbfb515c003d",
+          "sent_ms": 179380,
+          "final_callbacks": 34,
+          "first_source_ms_p50": 1087,
+          "first_translation_ms_p50": 1956,
+          "last_final_ms_p50": 199945,
+          "after_wav_ms_p50": 1717
+        }
+      }
+    },
+    "source_sha256": {
+      "src/core/latency.py": "0fec218bcf258a2d4ca47ecd9b01c99e172adf80a2c8f6fb5fdcf2f66e8e1b8b",
+      "src/engines/pipeline/engine.py": "8ccc36b1e2f6c93c0e96e5628dc75e1fd00d005d6db790d5c964d938956a835c",
+      "src/engines/pipeline/nllb_mt.py": "d30f97a894e752c1534f40577aa0e45cee1025760bea0dcfb4eabe370957b4f1",
+      "src/engines/pipeline/qwen_asr.py": "563e7988e560b973b7b8c117f4f826742bce41950bc8944de03ea051129573d9",
+      "src/engines/pipeline/whisper_asr.py": "53a0cc3a316126872f370cc2cc0498f495b9673d64d75efd36e7601af08b3948",
+      "src/engines/pipeline/llm_mt.py": "58d0d37204ecfd0cb0a87fb11c66ec5b88a82dbc5d00bbd575e8df3e65648c25"
+    },
+    "repeat": {
+      "qwen-06": {
+        "wall_s": 45.65,
+        "cpu_s": 163.41,
+        "max_sampled_rss_mib": 4853.4,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "mixed",
+        "asr_by_language": {
+          "en": "qwen3-asr-0.6b",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 9,
+            "first_source_ms_p50": 1867,
+            "first_translation_ms_p50": 2209,
+            "last_final_ms_p50": 4444,
+            "after_wav_ms_p50": 2854,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 1,
+            "checks_passed": 5
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 827,
+            "first_translation_ms_p50": 1371,
+            "last_final_ms_p50": 2874,
+            "after_wav_ms_p50": 1453,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      },
+      "sensevoice": {
+        "wall_s": 45.65,
+        "cpu_s": 59.36,
+        "max_sampled_rss_mib": 1825.3,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "asr_by_language": {
+          "en": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 982,
+            "first_translation_ms_p50": 1239,
+            "last_final_ms_p50": 3110,
+            "after_wav_ms_p50": 1555,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 4
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 1262,
+            "first_translation_ms_p50": 1658,
+            "last_final_ms_p50": 2656,
+            "after_wav_ms_p50": 1321,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      }
+    }
+  },
+  "after": {
+    "paired": {
+      "qwen-06": {
+        "wall_s": 45.66,
+        "cpu_s": 181.6,
+        "max_sampled_rss_mib": 4866.8,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "mixed",
+        "asr_by_language": {
+          "en": "qwen3-asr-0.6b",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 2,
+            "first_source_ms_p50": 2113,
+            "first_translation_ms_p50": 2430,
+            "last_final_ms_p50": 4146,
+            "after_wav_ms_p50": 2607,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 8,
+            "checks_passed": 1
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 842,
+            "first_translation_ms_p50": 1780,
+            "last_final_ms_p50": 3128,
+            "after_wav_ms_p50": 1683,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      },
+      "sensevoice": {
+        "wall_s": 45.66,
+        "cpu_s": 74.38,
+        "max_sampled_rss_mib": 1821.6,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "asr_by_language": {
+          "en": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 5,
+            "first_source_ms_p50": 1110,
+            "first_translation_ms_p50": 1924,
+            "last_final_ms_p50": 4019,
+            "after_wav_ms_p50": 2638,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 5,
+            "checks_passed": 3
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 6,
+            "first_source_ms_p50": 2153,
+            "first_translation_ms_p50": 2123,
+            "last_final_ms_p50": 3184,
+            "after_wav_ms_p50": 2175,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 4,
+            "checks_passed": 3
+          }
+        }
+      },
+      "turbo": {
+        "wall_s": 45.66,
+        "cpu_s": 193.43,
+        "max_sampled_rss_mib": 3789.5,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "mixed",
+        "asr_by_language": {
+          "en": "faster-whisper-large-v3-turbo",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 0,
+            "first_source_ms_p50": null,
+            "first_translation_ms_p50": null,
+            "last_final_ms_p50": null,
+            "after_wav_ms_p50": null,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 10,
+            "checks_passed": 0
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 878,
+            "first_translation_ms_p50": 1502,
+            "last_final_ms_p50": 3112,
+            "after_wav_ms_p50": 1554,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      }
+    },
+    "continuous": {
+      "wall_s": 203.84,
+      "cpu_s": 1082.3,
+      "max_sampled_rss_mib": 5001.1,
+      "late_frames": 0,
+      "checkpoints": [
+        {
+          "elapsed_s": 30.0,
+          "cpu_s": 161.14,
+          "rss_mib": 4896.5,
+          "channels": {
+            "en": {
+              "finals": 6,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 4919,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 3,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 15882,
+              "since_final_ms": 1158,
+              "max_gap_ms": 16889
+            }
+          }
+        },
+        {
+          "elapsed_s": 60.0,
+          "cpu_s": 337.12,
+          "rss_mib": 4867.4,
+          "channels": {
+            "en": {
+              "finals": 22,
+              "queued": 2,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 3292,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 7,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 10254,
+              "since_final_ms": 6585,
+              "max_gap_ms": 16889
+            }
+          }
+        },
+        {
+          "elapsed_s": 90.0,
+          "cpu_s": 508.03,
+          "rss_mib": 4895.3,
+          "channels": {
+            "en": {
+              "finals": 38,
+              "queued": 2,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 4397,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 13,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 5885,
+              "since_final_ms": 5635,
+              "max_gap_ms": 16889
+            }
+          }
+        },
+        {
+          "elapsed_s": 120.0,
+          "cpu_s": 661.51,
+          "rss_mib": 4894.4,
+          "channels": {
+            "en": {
+              "finals": 61,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 649,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 19,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 4364,
+              "since_final_ms": 3623,
+              "max_gap_ms": 16889
+            }
+          }
+        },
+        {
+          "elapsed_s": 150.0,
+          "cpu_s": 822.75,
+          "rss_mib": 4901.6,
+          "channels": {
+            "en": {
+              "finals": 81,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 5478,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 24,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": 7926,
+              "since_final_ms": 1397,
+              "max_gap_ms": 16889
+            }
+          }
+        },
+        {
+          "elapsed_s": 180.0,
+          "cpu_s": 972.35,
+          "rss_mib": 4907.3,
+          "channels": {
+            "en": {
+              "finals": 97,
+              "queued": 0,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 6638,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 29,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 10378,
+              "since_final_ms": 1982,
+              "max_gap_ms": 16889
+            }
+          }
+        },
+        {
+          "elapsed_s": 203.84,
+          "cpu_s": 1082.3,
+          "rss_mib": 4903.3,
+          "channels": {
+            "en": {
+              "finals": 111,
+              "queued": 1,
+              "lane_busy": true,
+              "last_caption_ms": null,
+              "since_final_ms": 1596,
+              "max_gap_ms": 17354
+            },
+            "zh": {
+              "finals": 34,
+              "queued": 0,
+              "lane_busy": false,
+              "last_caption_ms": 2584,
+              "since_final_ms": 4017,
+              "max_gap_ms": 16889
+            }
+          }
+        }
+      ],
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "qwen3-asr-0.6b",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "tail_ms": 3000,
+      "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+      "continuous": true,
+      "cycles": 12,
+      "clips_per_channel": 120,
+      "channels": {
+        "en": {
+          "sha256": "16764108c69aebffe88e601c7c10b2c1260ca6e2b929d8e3137931ec1d5e721f",
+          "sent_ms": 201320,
+          "final_callbacks": 111,
+          "first_source_ms_p50": 2231,
+          "first_translation_ms_p50": 2597,
+          "last_final_ms_p50": 202246,
+          "after_wav_ms_p50": 1408
+        },
+        "zh": {
+          "sha256": "cfe4c242a42281c4ab42877c20cdab06727fc0131ab0d62aca19bbfb515c003d",
+          "sent_ms": 179380,
+          "final_callbacks": 34,
+          "first_source_ms_p50": 1064,
+          "first_translation_ms_p50": 2103,
+          "last_final_ms_p50": 199825,
+          "after_wav_ms_p50": 1597
+        }
+      }
+    },
+    "source_sha256": {
+      "src/core/latency.py": "40fc286220384cac04ce11d9ab563f7237c122c48f6ae5670c419485ac297404",
+      "src/engines/pipeline/cpu_budget.py": "e600ceef00254ca7e6d6e00537866bed295a5f77d57ad4ccc0d4409d81374073",
+      "src/engines/pipeline/engine.py": "05c4feff0d474822d8e68c179b45f4273d8d8bd989d4732a63ad45d052aeddc6",
+      "src/engines/pipeline/nllb_mt.py": "8ff8e6595018699369bb06d183498a1413ae8cb4f84f14aa5e4030ac39593af1",
+      "src/engines/pipeline/qwen_asr.py": "4b82ca4a0f9094d8ace580633f2ad85fc5d9d6fb4be7b4a9e5ddfe155f3c143e",
+      "src/engines/pipeline/whisper_asr.py": "439992aae810bdb421aa3543372afae859b94f07826189a6b5dce94d4b0aa0a2",
+      "src/engines/pipeline/llm_mt.py": "63756eb2087296edf79976936260bd6e378aa87e3698b9a5ae4f3943535cf3da"
+    },
+    "repeat": {
+      "qwen-06": {
+        "wall_s": 45.65,
+        "cpu_s": 161.93,
+        "max_sampled_rss_mib": 4926.6,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "mixed",
+        "asr_by_language": {
+          "en": "qwen3-asr-0.6b",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 7,
+            "first_source_ms_p50": 1895,
+            "first_translation_ms_p50": 2108,
+            "last_final_ms_p50": 4440,
+            "after_wav_ms_p50": 2943,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 3,
+            "checks_passed": 5
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 834,
+            "first_translation_ms_p50": 1657,
+            "last_final_ms_p50": 2869,
+            "after_wav_ms_p50": 1565,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      },
+      "sensevoice": {
+        "wall_s": 45.65,
+        "cpu_s": 47.46,
+        "max_sampled_rss_mib": 1814.2,
+        "late_frames": 0,
+        "checkpoints": [],
+        "asr": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+        "asr_by_language": {
+          "en": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+          "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+        },
+        "tail_ms": 3000,
+        "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+        "continuous": false,
+        "cycles": 1,
+        "clips_per_channel": 10,
+        "channels": {
+          "en": {
+            "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+            "sent_ms": 23820,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 884,
+            "first_translation_ms_p50": 1215,
+            "last_final_ms_p50": 3059,
+            "after_wav_ms_p50": 1413,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 4
+          },
+          "zh": {
+            "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+            "sent_ms": 21540,
+            "final_callbacks": 10,
+            "first_source_ms_p50": 1207,
+            "first_translation_ms_p50": 1588,
+            "last_final_ms_p50": 2646,
+            "after_wav_ms_p50": 1311,
+            "windows": 10,
+            "gate_closed": 0,
+            "no_final": 0,
+            "checks_passed": 6
+          }
+        }
+      }
+    }
+  },
+  "rejected_trial": {
+    "cpu_budget": {
+      "asr": 3,
+      "mt": 2
+    },
+    "qwen-06": {
+      "wall_s": 45.66,
+      "cpu_s": 140.8,
+      "max_sampled_rss_mib": 4889.7,
+      "late_frames": 0,
+      "checkpoints": [],
+      "asr": "mixed",
+      "asr_by_language": {
+        "en": "qwen3-asr-0.6b",
+        "zh": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17"
+      },
+      "tail_ms": 3000,
+      "mt": "JustFrederik/nllb-200-distilled-600M-ct2-int8",
+      "continuous": false,
+      "cycles": 1,
+      "clips_per_channel": 10,
+      "channels": {
+        "en": {
+          "sha256": "82f6f86a75ffdf665778f684075dc4d8b3e1485dc2c2a6711310af1a904941d8",
+          "sent_ms": 23820,
+          "final_callbacks": 2,
+          "first_source_ms_p50": 2026,
+          "first_translation_ms_p50": 2415,
+          "last_final_ms_p50": 4213,
+          "after_wav_ms_p50": 2739,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 8,
+          "checks_passed": 1
+        },
+        "zh": {
+          "sha256": "b07868a28b9c41a19e1a1581b374c465628dedffdb148e1c85c32e0f8b5a9b74",
+          "sent_ms": 21540,
+          "final_callbacks": 10,
+          "first_source_ms_p50": 903,
+          "first_translation_ms_p50": 1830,
+          "last_final_ms_p50": 3311,
+          "after_wav_ms_p50": 1871,
+          "windows": 10,
+          "gate_closed": 0,
+          "no_final": 0,
+          "checks_passed": 6
+        }
+      }
+    }
+  }
+}

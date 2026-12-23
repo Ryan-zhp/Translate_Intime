@@ -151,3 +151,40 @@ def test_failed_player_start_stops_capture_and_engine(tmp_path, monkeypatch) -> 
     assert pipeline._play_outbound_voice is False
     assert _FailOnceCapture.instances[0].stop_calls == 1
     assert _FailingPlayer.instances[0].stop_calls == 1
+
+
+def test_application_target_bypasses_endpoint_and_failure_keeps_mic(tmp_path, monkeypatch):
+    from src.audio.application_capture import ApplicationTarget
+    from src.core.exceptions import EngineLoadError
+
+    pipeline = TranslationPipeline(
+        AppConfigModel(
+            log_dir=str(tmp_path),
+            translation_mode="economy",
+            capture_backend="application",
+            vad_enabled=False,
+            vad_game_enabled=False,
+        )
+    )
+    pipeline._engine = engine = _FakeEngine()
+    pipeline._loopback_device = "speaker.monitor"
+    pipeline._subtitle_logger.begin_session = Mock(return_value=tmp_path / "session.txt")
+    monkeypatch.setattr("src.core.pipeline.AudioCapture", _FailOnceCapture)
+    monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: pytest.fail("mixed endpoint"))
+    monkeypatch.setattr(_FailOnceCapture, "instances", [])
+    monkeypatch.setattr(_FailOnceCapture, "should_fail", False)
+    pipeline.start_channel(Direction.OUTBOUND, play_voice=False)
+    with pytest.raises(EngineLoadError, match="选择"):
+        pipeline.start_channel(Direction.INBOUND, play_voice=False)
+    assert engine.started == [Direction.OUTBOUND]
+    target = ApplicationTarget("pipewire", 42, 777, "game")
+    _FailOnceCapture.should_fail = True
+    with pytest.raises(EngineRuntimeError, match="unavailable"):
+        pipeline.start_channel(Direction.INBOUND, play_voice=False, application=target)
+    assert pipeline.active_channels() == [Direction.OUTBOUND]
+    pipeline.start_channel(Direction.INBOUND, play_voice=False, application=target)
+    assert _FailOnceCapture.instances[-1].device == target
+    assert pipeline._loopback_device == "speaker.monitor"
+    pipeline.stop_channel(Direction.INBOUND)
+    assert pipeline.active_channels() == [Direction.OUTBOUND]
+    pipeline.stop_channel(Direction.OUTBOUND)

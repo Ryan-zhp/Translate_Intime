@@ -1,0 +1,36 @@
+{"id":"cs-ct","game":"CS2","lang":"en","text":"CT!","terms":["CT方"],"forbid":["方方"]}
+{"id":"cs-spawn","game":"CS2","lang":"en","text":"They watch CT Spawn.","terms":["警家"],"forbid":["T方","方方"]}
+{"id":"cs-mid","game":"CS2","lang":"en","text":"Mid Doors!","terms":["中门"],"forbid":["中路"]}
+{"id":"cs-midnight","game":"CS2","lang":"en","text":"Midnight at B Apps.","terms":["B二楼"],"forbid":["中路"]}
+{"id":"cs-long","game":"CS2","lang":"zh","text":"A大！","terms":["A Long"]}
+{"id":"cs-tunnel","game":"CS2","lang":"zh","text":"B洞！","terms":["B Tunnel"]}
+{"id":"cs-flash","game":"CS2","lang":"zh","text":"闪光弹。","terms":["Flashbang"]}
+{"id":"cs-smoke","game":"CS2","lang":"en","text":"Smoke Grenade!","terms":["烟雾弹"]}
+{"id":"cs-peek","game":"CS2","lang":"en","text":"Don't Peek!","terms":["别peek"],"negative":"别","forbid":["可以peek"]}
+{"id":"cs-feed","game":"CS2","lang":"zh","text":"别送！","terms":["Feed"],"negative":"don't"}
+{"id":"cs-armor","game":"CS2","lang":"zh","text":"没甲。","terms":["Armor"],"negative":"no"}
+{"id":"cs-money","game":"CS2","lang":"en","text":"No Money.","terms":["没钱"],"negative":"没"}
+{"id":"cs-hp","game":"CS2","lang":"en","text":"CT Spawn, 12 HP!","terms":["警家"],"digits":["12"]}
+{"id":"cs-time","game":"CS2","lang":"zh","text":"B点还有 2.5 秒。","terms":["B Site"],"digits":["2.5"]}
+{"id":"cs-count","game":"CS2","lang":"en","text":"2 at Mid Doors, 1 at B Site.","terms":["中门","B包点"],"digits":["2","1"]}
+{"id":"cs-clutch","game":"CS2","lang":"zh","text":"一打三！","terms":["1v3"],"digits":["1","3"]}
+{"id":"cs-repeat","game":"CS2","lang":"zh","text":"转点！","terms":["Rotate"],"repeat":3}
+{"id":"cs-repeat-short","game":"CS2","lang":"en","text":"Rush","terms":["快攻"],"repeat":2}
+{"id":"cs-duplex-a","game":"CS2","lang":"en","text":"A Long!","terms":["A大"],"forbid":["中门"],"overlap":"cs"}
+{"id":"cs-duplex-b","game":"CS2","lang":"zh","text":"中门！","terms":["Mid Doors"],"forbid":["A Long"],"overlap":"cs"}
+{"id":"dota-roshan","game":"DOTA2","lang":"en","text":"Roshan!","terms":["肉山"],"forbid":["打肉"]}
+{"id":"dota-attack","game":"DOTA2","lang":"en","text":"Attack Roshan!","terms":["打肉山"]}
+{"id":"dota-aegis","game":"DOTA2","lang":"en","text":"Aegis!","terms":["不朽盾"]}
+{"id":"dota-vision","game":"DOTA2","lang":"zh","text":"高地视野。","terms":["High Ground Vision"]}
+{"id":"dota-cooldown","game":"DOTA2","lang":"zh","text":"买活冷却 45 秒。","terms":["Buyback Cooldown"],"digits":["45"],"forbid":["Burst"]}
+{"id":"dota-no-mana","game":"DOTA2","lang":"en","text":"No Mana!","terms":["没蓝"],"negative":"没"}
+{"id":"dota-no-ult","game":"DOTA2","lang":"zh","text":"没大！","terms":["Ultimate"],"negative":"no"}
+{"id":"dota-wait","game":"DOTA2","lang":"zh","text":"别急！","terms":["Rush"],"negative":"don't"}
+{"id":"dota-repeat-zh","game":"DOTA2","lang":"zh","text":"买活","terms":["Buyback"],"repeat":2}
+{"id":"dota-repeat-en","game":"DOTA2","lang":"en","text":"Retreat!","terms":["撤退"],"repeat":3}
+{"id":"dota-duplex-a","game":"DOTA2","lang":"en","text":"High Ground!","terms":["高地"],"forbid":["没视野"],"overlap":"dota"}
+{"id":"dota-duplex-b","game":"DOTA2","lang":"zh","text":"没视野！","terms":["Vision"],"negative":"no","forbid":["Ground"],"overlap":"dota"}
+{"id":"cs-mixed-en","game":"CS2","lang":"en","text":"Mid Doors, B Tunnel!","terms":["中门","B洞"],"mixed":true}
+{"id":"cs-mixed-zh","game":"CS2","lang":"zh","text":"警家，A小！","terms":["CT Spawn","A Short"],"mixed":true}
+{"id":"dota-mixed-en","game":"DOTA2","lang":"en","text":"Top Lane, No Vision!","terms":["上路","没视野"],"negative":"没","mixed":true}
+{"id":"dota-mixed-zh","game":"DOTA2","lang":"zh","text":"没蓝，撤退！","terms":["Mana","Fall Back"],"negative":"no","mixed":true}

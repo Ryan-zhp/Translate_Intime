@@ -1,43 +1,43 @@
-"""Desktop-lyrics style subtitle overlay: draggable, resizable, lockable."""
+"""Click-through subtitles with a separate interactive positioning mode."""
 
 from __future__ import annotations
 
 import html
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import partial
 from typing import NamedTuple, override
 
-from PyQt6.QtCore import QEasingCurve, QEvent, QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation
+from PyQt6.QtCore import QPoint, QRect, QSize, Qt, QTimer, QVariantAnimation
 from PyQt6.QtGui import (
+    QCloseEvent,
     QColor,
     QCursor,
-    QEnterEvent,
     QFont,
     QFontMetrics,
+    QGuiApplication,
     QMouseEvent,
     QPainter,
     QPaintEvent,
     QResizeEvent,
+    QScreen,
 )
 from PyQt6.QtWidgets import (
+    QApplication,
     QGraphicsDropShadowEffect,
     QLabel,
     QMenu,
-    QSizePolicy,
-    QVBoxLayout,
     QWidget,
 )
 
+from src.gui.subtitle_layout import caption_page, fit_to_screen
 from src.models.enums import Direction
 
 _MAX_HISTORY = 40
-# Reference geometry: at this size text renders at the configured font size
-_REF_WIDTH = 560
-_REF_HEIGHT = 130
-_MIN_SCALE = 0.5
-_MAX_SCALE = 4.0
-_MARGINS = (20, 14, 20, 16)
-_SPACING = 4
+_PAD_X = 16
+_PAD_Y = 7
+_SPACING = 3
 OPACITY_PRESETS = (1.0, 0.85, 0.7, 0.5, 0.3, 0.15, 0.0)
 # Reading time for a finished caption before the next one may replace it.
 _DWELL_MIN_S = 1.2
@@ -78,6 +78,20 @@ class Caption(NamedTuple):
     speaker: Direction | None = None
 
 
+@dataclass
+class _Lane:
+    """A speaker owns its draft and reading time, even in a shared window."""
+
+    dwell: QTimer
+    expiry: QTimer
+    current: Caption | None = None
+    draft: Caption | None = None
+    # Keep the original whole for history; resize only reflows the unread suffix.
+    offset: int = 0
+    page_end: int = 0
+    queue: deque[Caption] = field(default_factory=deque)
+
+
 def _rich(text: str) -> str:
     return html.escape(text).replace("\n", "<br>")
 
@@ -95,14 +109,9 @@ def _parse_rgb(value: str, fallback: str) -> tuple[int, int, int]:
 
 
 class SubtitleOverlay(QWidget):
-    """A translucent, always-on-top lyric window.
-
-    ``direction=None`` makes one merged window for both channels; each caption is
-    then tagged with its speaker.
-    """
+    """The saved window bounds constrain captions, not the size of their plate."""
 
     _CORNER_SIZE = 18
-    _EDGE_MARGIN = 8
 
     def __init__(
         self,
@@ -110,15 +119,14 @@ class SubtitleOverlay(QWidget):
         *,
         font_size: int = 22,
         opacity: float = 0.88,
-        locked: bool = False,
-        history_lines: int = 2,
-        show_original: bool = True,
+        history_lines: int = 0,
+        show_original: bool = False,
         text_color: str = DEFAULT_TEXT_COLOR,
         background_color: str = DEFAULT_BG_COLOR,
         font_family: str = "",
         auto_hide: bool = True,
         on_geometry_changed: Callable[[str, tuple[int, int, int, int]], None] | None = None,
-        on_lock_changed: Callable[[str, bool], None] | None = None,
+        on_adjustment_changed: Callable[[], None] | None = None,
         on_font_size_requested: Callable[[int], None] | None = None,
         on_opacity_requested: Callable[[float], None] | None = None,
         parent: QWidget | None = None,
@@ -130,32 +138,26 @@ class SubtitleOverlay(QWidget):
         self._text_rgb = _parse_rgb(text_color, DEFAULT_TEXT_COLOR)
         self._bg_rgb = _parse_rgb(background_color, DEFAULT_BG_COLOR)
         self._font_family = (font_family or "").strip()
-        # Base size from settings; _font_size is the live size after window scaling
-        self._base_font_size = max(12, min(72, int(font_size)))
-        self._font_size = self._base_font_size
-        self._scale = 1.0
+        self._font_size = max(12, min(72, int(font_size)))
+        self._plate = QRect()
+        self._tagged = False
         self._opacity = max(0.0, min(1.0, opacity))
         self._menu_style = ""
-        self._locked = locked
         self._history_cap = max(0, min(_MAX_HISTORY, history_lines))
         self._show_original = show_original
         self._history: deque[Caption] = deque(
             maxlen=max(1, self._history_cap) if self._history_cap else 1
         )
-        self._current = Caption("", "")
-        self._was_final = True
-        # Finished captions waiting until the current one has been on screen long enough.
-        self._queue: deque[Caption] = deque()
-        self._dwell_timer = QTimer(self)
-        self._dwell_timer.setSingleShot(True)
-        self._dwell_timer.timeout.connect(self._advance_queue)
-        self._live_text: dict[Direction | None, str] = {}
+        self._lanes: dict[Direction | None, _Lane] = {}
+        self._sample: Caption | None = None
+        self._adjusting = False
         self._idle_timer = QTimer(self)
         self._idle_timer.setSingleShot(True)
         self._idle_timer.setInterval(int(_IDLE_HIDE_S * 1000))
         self._idle_timer.timeout.connect(self._fade_out_if_idle)
         self._fade = QVariantAnimation(self)
         self._fade.setDuration(_FADE_MS)
+        self._fade.finished.connect(self._clear_after_fade)
         self._fade.valueChanged.connect(self._on_fade_value)
         self._dragging = False
         self._resizing = False
@@ -163,45 +165,12 @@ class SubtitleOverlay(QWidget):
         self._resize_start = QPoint()
         self._start_geometry = QRect()
         self._on_geometry_changed = on_geometry_changed
-        self._on_lock_changed = on_lock_changed
+        self._on_adjustment_changed = on_adjustment_changed
         self._on_font_size_requested = on_font_size_requested
         self._on_opacity_requested = on_opacity_requested
-        self._hover = False
-
         self._setup_window()
         self._setup_labels()
-        self._sync_font_to_size(force=True)
-        self.set_locked(locked)
-
-    def _compute_scale(self) -> float:
-        """Zoom factor vs. the reference window: grow both sides to magnify the text."""
-        w = max(self.minimumWidth(), self.width())
-        h = max(self.minimumHeight(), self.height())
-        scale = min(w / float(_REF_WIDTH), h / float(_REF_HEIGHT))
-        return max(_MIN_SCALE, min(_MAX_SCALE, scale))
-
-    def _compute_font_size(self) -> int:
-        return max(10, int(round(self._base_font_size * self._compute_scale())))
-
-    def _sync_font_to_size(self, *, force: bool = False) -> bool:
-        """Apply scaled font if it changed. Returns True when style was refreshed."""
-        new_size = self._compute_font_size()
-        if not force and new_size == self._font_size:
-            return False
-        self._font_size = new_size
-        self._scale = self._compute_scale()
-        self._apply_scaled_margins()
         self._apply_style()
-        return True
-
-    def _apply_scaled_margins(self) -> None:
-        layout = self.layout()
-        if layout is None:
-            return
-        s = self._scale
-        left, top, right, bottom = (max(6, int(round(v * s))) for v in _MARGINS)
-        layout.setContentsMargins(left, top, right, bottom)
-        self._body_layout.setSpacing(max(2, int(round(_SPACING * s))))
 
     def _history_px(self) -> int:
         return max(10, int(round(self._font_size * 0.65)))
@@ -219,50 +188,40 @@ class SubtitleOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setMouseTracking(True)
-        self.setMinimumSize(280, 80)
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        screen = self.screen()
+        area = screen.availableGeometry() if screen else QRect(0, 0, 640, 180)
+        w, h = 640, 180
+        x = area.x() + (area.width() - w) // 2
+        gap = area.height() // 12
+        y = area.y() + gap if self._direction == Direction.OUTBOUND else area.bottom() + 1 - gap - h
+        self.setGeometry(fit_to_screen(QRect(x, y, w, h), [area]))
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.screenRemoved.connect(self._fit_window)
+            app.screenAdded.connect(self._watch_screen)
+            for screen in app.screens():
+                self._watch_screen(screen)
 
-        # Default placement: mic top-center, game / merged bottom-center-ish
-        if self._direction == Direction.OUTBOUND:
-            self.setGeometry(420, 80, 560, 130)
-        elif self._direction == Direction.INBOUND:
-            self.setGeometry(420, 720, 560, 130)
-        else:
-            self.setGeometry(400, 660, 640, 180)
+    def _watch_screen(self, screen: QScreen) -> None:
+        screen.availableGeometryChanged.connect(self._fit_window)
+
+    def _fit_window(self) -> None:
+        areas = [s.availableGeometry() for s in QGuiApplication.screens()]
+        self.setGeometry(fit_to_screen(self.geometry(), areas))
 
     def _setup_labels(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(*_MARGINS)
-        layout.setSpacing(0)
-        self._body = QWidget(self)
-        self._body_layout = QVBoxLayout(self._body)
-        self._body_layout.setContentsMargins(0, 0, 0, 0)
-        self._body_layout.setSpacing(_SPACING)
-        layout.addWidget(self._body)
-
-        self._history_label = QLabel("")
-        self._original = QLabel("")
-        self._translated = QLabel("等待语音…")
-        # Speech still being recognized/translated; never replaces a finished caption.
-        self._live = QLabel("")
-        self._live.setVisible(False)
-        self._history_label.setWordWrap(True)
-        self._original.setWordWrap(True)
-        self._translated.setWordWrap(True)
-        self._live.setWordWrap(True)
-        self._history_label.setAlignment(
-            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignBottom
-        )
-        self._original.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._translated.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._live.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._history_label = QLabel(self)
+        self._original = QLabel(self)
+        self._translated = QLabel(self)
+        self._live = QLabel(self)
         labels = (self._history_label, self._original, self._translated, self._live)
         for lab in labels:
             lab.setTextFormat(Qt.TextFormat.RichText)
-
-        # Keep labels content-sized so a tall window does not stretch line gaps
-        tight = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
-        for lab in labels:
-            lab.setSizePolicy(tight)
+            lab.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lab.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            lab.hide()
 
         # Per-label shadows keep text legible on a clear plate (Qt can't nest effects)
         self._shadows: list[QGraphicsDropShadowEffect] = []
@@ -271,50 +230,23 @@ class SubtitleOverlay(QWidget):
             shadow.setOffset(0, 1)
             lab.setGraphicsEffect(shadow)
             self._shadows.append(shadow)
-        # Finalized lines fade in by animating the text alpha
-        self._anim = QVariantAnimation(self)
-        self._anim.setDuration(220)
-        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-        self._anim.valueChanged.connect(self._on_anim_value)
-
-        # History + current packed at the bottom (lyric style)
-        body = self._body_layout
-        body.addStretch(1)
-        body.addWidget(self._history_label, 0, Qt.AlignmentFlag.AlignBottom)
-        body.addWidget(self._original, 0, Qt.AlignmentFlag.AlignBottom)
-        body.addWidget(self._translated, 0, Qt.AlignmentFlag.AlignBottom)
-        body.addWidget(self._live, 0, Qt.AlignmentFlag.AlignBottom)
-
-    def _history_font(self) -> QFont:
-        font = QFont()
-        font.setFamilies(self._font_families())
-        font.setPixelSize(self._history_px())
-        return font
 
     def _content_width(self) -> int:
-        layout = self.layout()
-        m = layout.contentsMargins() if layout is not None else None
-        left = m.left() if m else 20
-        right = m.right() if m else 20
-        return max(40, self.width() - left - right)
-
-    def _text_height(self, text: str, font: QFont, width: int) -> int:
-        if not text:
-            return 0
-        fm = QFontMetrics(font)
-        return fm.boundingRect(0, 0, width, 10_000, Qt.TextFlag.TextWordWrap, text).height()
+        return max(1, self.width() - 2 * _PAD_X)
 
     @property
     def merged(self) -> bool:
         return self._direction is None
 
-    def _tag_plain(self, speaker: Direction | None) -> str:
-        if not self.merged or speaker is None:
-            return ""
-        return _SPEAKER_TAGS[speaker] + "  "
+    def _prefix_width(self, speaker: Direction | None, font: QFont) -> int:
+        if not self._tagged or speaker is None:
+            return 0
+        bold = QFont(font)
+        bold.setBold(True)
+        return QFontMetrics(bold).horizontalAdvance(_SPEAKER_TAGS[speaker] + "  ") + 4
 
     def _tag_html(self, speaker: Direction | None) -> str:
-        if not self.merged or speaker is None:
+        if not self._tagged or speaker is None:
             return ""
         r, g, b = self._text_rgb
         dark_text = 0.299 * r + 0.587 * g + 0.114 * b < 128
@@ -323,66 +255,35 @@ class SubtitleOverlay(QWidget):
             f'<span style="color:{color}; font-weight:700">{_SPEAKER_TAGS[speaker]}</span>&nbsp; '
         )
 
-    def _entry_lines(self, entry: Caption) -> tuple[str, ...]:
-        if self._show_original and entry.original:
-            return (entry.original, entry.translated)
-        return (entry.translated,)
+    def _lane(self, speaker: Direction | None) -> _Lane:
+        if speaker not in self._lanes:
+            lane = _Lane(QTimer(self), QTimer(self))
+            lane.dwell.setSingleShot(True)
+            lane.dwell.timeout.connect(partial(self._advance_queue, speaker))
+            lane.expiry.setSingleShot(True)
+            lane.expiry.setInterval(int(_IDLE_HIDE_S * 1000))
+            lane.expiry.timeout.connect(partial(self._expire_lane, speaker))
+            self._lanes[speaker] = lane
+        return self._lanes[speaker]
 
-    def _entry_height(self, entry: Caption, width: int) -> int:
-        hist_font = self._history_font()
-        lines = self._entry_lines(entry)
-        text = self._tag_plain(entry.speaker) + "\n".join(lines)
-        return self._text_height(text, hist_font, width) + 6  # gap between archived utterances
+    def _current_lines(self) -> list[Caption]:
+        if self._sample is not None:
+            return [self._sample]
+        return [lane.current for lane in self._ordered_lanes() if lane.current is not None]
+
+    def _ordered_lanes(self) -> list[_Lane]:
+        # Stable order regardless of which engine produces its first result first.
+        order = (Direction.INBOUND, Direction.OUTBOUND, None)
+        return [self._lanes[d] for d in order if d in self._lanes]
 
     def _live_lines(self) -> list[tuple[Direction | None, str]]:
-        return [(speaker, text) for speaker, text in self._live_text.items() if text]
-
-    def _current_block_height(self, width: int) -> int:
-        spacing = self._body_layout.spacing()
-        h = 0
-        small_font = QFont(self._translated.font())
-        small_font.setPixelSize(self._original_px())
-        if self._show_original and self._current.original:
-            h += self._text_height(self._current.original, small_font, width) + spacing
-        trans = self._tag_plain(self._current.speaker) + (self._current.translated or "等待语音…")
-        h += self._text_height(trans, self._translated.font(), width)
-        live = "\n".join(self._tag_plain(sp) + text for sp, text in self._live_lines())
-        if live:
-            h += spacing + self._text_height(live, small_font, width)
-        return h
-
-    def _history_budget_height(self) -> int:
-        """Pixels available for archived lines (window height minus chrome + current)."""
-        layout = self.layout()
-        m = layout.contentsMargins() if layout else None
-        spacing = self._body_layout.spacing()
-        top = m.top() if m else _MARGINS[1]
-        bottom = m.bottom() if m else _MARGINS[3]
-        width = self._content_width()
-        budget = self.height() - top - bottom
-        budget -= self._current_block_height(width) + spacing
-        return max(0, budget)
-
-    def _visible_history_entries(self) -> list[Caption]:
-        if self._history_cap <= 0 or not self._history:
-            return []
-        width = self._content_width()
-        budget = self._history_budget_height()
-        selected: list[Caption] = []
-        used = 0
-        for entry in reversed(self._history):
-            need = self._entry_height(entry, width)
-            if selected and used + need > budget:
-                break
-            if not selected and need > budget:
-                # Too short for even one archived line
-                break
-            selected.append(entry)
-            used += need
-            if len(selected) >= self._history_cap:
-                break
-        selected.reverse()
-        return selected
+        lines = []
+        for lane in self._ordered_lanes():
+            if lane.draft is not None:
+                text = lane.draft.translated or (lane.draft.original if self._show_original else "")
+                if text:
+                    lines.append((lane.draft.speaker, text))
+        return lines
 
     def _apply_style(self) -> None:
         # Text stays opaque; the opacity setting only affects the background plate
@@ -394,24 +295,36 @@ class SubtitleOverlay(QWidget):
             f"color: {self._text_rgba(200)}; "
             f"font-size: {self._original_px()}px; background: transparent;"
         )
-        self._original.setVisible(self._show_original)
-        self._live.setStyleSheet(
-            f"color: {self._text_rgba(140)}; font-style: italic; "
-            f"font-size: {self._original_px()}px; background: transparent;"
+        self._translated.setStyleSheet(
+            f"color: {self._text_rgba(255)}; "
+            f"font-size: {self._font_size}px; font-weight: 600; background: transparent;"
         )
-        self._set_translated_alpha(255 if self._was_final else 230)
         r, g, b = self._text_rgb
         dark_text = 0.299 * r + 0.587 * g + 0.114 * b < 128
         color = QColor(255, 255, 255, 170) if dark_text else QColor(0, 0, 0, 200)
         for shadow in self._shadows:
             shadow.setColor(color)
-            shadow.setBlurRadius(max(4.0, 8 * self._scale))
+            shadow.setBlurRadius(6.0)
         font = QFont()
         font.setFamilies(self._font_families())
         font.setPixelSize(self._font_size)
         font.setWeight(QFont.Weight.DemiBold)
         self._translated.setFont(font)
-        self._history_label.setFont(self._history_font())
+        font.setWeight(QFont.Weight.Normal)
+        for label, size in (
+            (self._history_label, self._history_px()),
+            (self._original, self._original_px()),
+            (self._live, self._original_px()),
+        ):
+            font.setPixelSize(size)
+            label.setFont(font)
+        # Leave room for one line per speaker even at the largest font size.
+        line = QFontMetrics(self._translated.font()).height() + self._font_size // 3
+        self.setMinimumSize(
+            max(280, 5 * self._font_size + 2 * _PAD_X),
+            max(80, 2 * _PAD_Y + line * (2 if self.merged else 1)),
+        )
+        self._fit_window()
 
     def set_history_lines(self, n: int) -> None:
         self._history_cap = max(0, min(_MAX_HISTORY, int(n)))
@@ -422,26 +335,11 @@ class SubtitleOverlay(QWidget):
         )
         if self._history_cap == 0:
             self._history.clear()
-        self._render_history()
+        self._render()
 
     def set_show_original(self, show: bool) -> None:
         self._show_original = bool(show)
-        self._original.setVisible(self._show_original)
-        self._render_current()
-        self._render_history()
-
-    def _render_history(self) -> None:
-        entries = self._visible_history_entries()
-        if not entries:
-            self._history_label.setText("")
-            self._history_label.setVisible(False)
-            return
-        blocks = [
-            self._tag_html(entry.speaker) + "<br>".join(_rich(t) for t in self._entry_lines(entry))
-            for entry in entries
-        ]
-        self._history_label.setVisible(True)
-        self._history_label.setText("<br>".join(blocks))
+        self._render()
 
     def set_text(
         self,
@@ -451,103 +349,266 @@ class SubtitleOverlay(QWidget):
         is_final: bool = True,
         speaker: Direction | None = None,
     ) -> None:
-        """Show a caption; partial text goes to the live line, finished text is queued.
-
-        A finished caption stays on the main line for at least its reading time
-        (``reading_time_s``) before the next one rolls it up into history, so a
-        long passage translated sentence by sentence reads like roll-up captions
-        instead of flashing past.
-        """
+        """A correction replaces a draft; only finals compete for this speaker's time."""
         speaker = speaker if speaker is not None else self._direction
         orig = (original or "").strip()
         trans = (translated or "").strip()
-        self._wake()
-        if not is_final:
-            live = trans if trans and trans not in _PLACEHOLDERS else orig
-            self._set_live(speaker, live if live not in _PLACEHOLDERS else "")
-            self._render_history()
-            return
-        self._set_live(speaker, "")
-        if not trans:
-            return
+        if orig in _PLACEHOLDERS:
+            orig = ""
+        if trans in _PLACEHOLDERS:
+            trans = ""
+        self._sample = None
+        lane = self._lane(speaker)
         caption = Caption(orig, trans, speaker)
-        if caption == self._current or caption in self._queue:
-            return
-        if not self._dwell_timer.isActive():
-            self._show_caption(caption)
-            return
-        self._queue.append(caption)
-        while len(self._queue) > _MAX_QUEUED:
-            # Falling behind the speaker: skip the main line, keep it readable in history.
-            self._archive(self._queue.popleft())
-        self._render_history()
+        if not is_final:
+            lane.draft = caption if orig or trans else None
+        else:
+            lane.draft = None
+            if trans:
+                if not lane.dwell.isActive():
+                    self._show_caption(lane, caption)
+                else:
+                    lane.queue.append(caption)
+                    if len(lane.queue) > _MAX_QUEUED:
+                        self._archive(lane.queue.popleft())
+        if trans or lane.draft:
+            lane.expiry.start()
+        if trans or (lane.draft and self._show_original):
+            self._wake()
+        self._render()
+
+    def clear_draft(self, speaker: Direction) -> None:
+        lane = self._lanes.get(speaker)
+        if lane is not None:
+            lane.draft = None
+            self._render()
 
     def clear_speaker(self, speaker: Direction) -> None:
-        """Drop the unfinished line of a channel that stopped (merged window only)."""
-        self._set_live(speaker, "")
-        self._render_history()
+        """Stopping one direction must not cancel another speaker's reading time."""
+        lane = self._lanes.get(speaker)
+        if lane is not None:
+            lane.dwell.stop()
+            lane.expiry.stop()
+            lane.queue.clear()
+            lane.current = lane.draft = None
+        self._history = deque(
+            (c for c in self._history if c.speaker != speaker), maxlen=self._history.maxlen
+        )
+        self._render()
 
-    def _set_live(self, speaker: Direction | None, text: str) -> None:
-        if text:
-            self._live_text[speaker] = text
-        else:
-            self._live_text.pop(speaker, None)
-        self._render_live()
+    def _expire_lane(self, speaker: Direction | None) -> None:
+        lane = self._lanes[speaker]
+        # A lost final must not keep a draft on screen indefinitely.
+        lane.draft = None
+        if lane.dwell.isActive() or lane.queue:
+            lane.expiry.start()
+        elif (
+            speaker is not None
+            and self._auto_hide
+            and not self._adjusting
+            and any(
+                other is not lane and (other.current or other.draft)
+                for other in self._lanes.values()
+            )
+        ):
+            self.clear_speaker(speaker)
+            return
+        self._render()
 
-    def _render_live(self) -> None:
-        lines = self._live_lines()
-        self._live.setText("<br>".join(self._tag_html(sp) + _rich(t) for sp, t in lines))
-        self._live.setVisible(bool(lines))
+    def adjust(self, sample: Caption | None) -> None:
+        """A positioning sample is display-only, never a caption or a queue item."""
+        self._sample = sample
+        self._set_adjusting(True)
+
+    def end_adjustment(self) -> None:
+        if self._adjusting:
+            self._sample = None
+            self._set_adjusting(False)
+
+    def _set_adjusting(self, active: bool) -> None:
+        self._adjusting = active
+        self._dragging = self._resizing = False
+        self.unsetCursor()
+        # Qt derives the native input flag from this attribute during recreation.
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, not active)
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, not active)
+        self._fit_window()
+        self._wake()
+        self._render()  # changing window flags hides the native window
+        if self._on_adjustment_changed:
+            self._on_adjustment_changed()
+
+    def _render(self) -> None:
+        self._layout_content()
+        visible = self._adjusting or not self._plate.isEmpty()
+        if not visible:
+            self._idle_timer.stop()
+        if visible != self.isVisible():
+            self.setVisible(visible)
+
+    def _compact(self, label: QLabel, text: str, speaker: Direction | None = None) -> str:
+        font = label.font()
+        width = self._content_width() - self._prefix_width(speaker, font) - 4
+        line = QFontMetrics(font).elidedText(
+            " ".join(text.split()), Qt.TextElideMode.ElideRight, width
+        )
+        return self._tag_html(speaker) + _rich(line)
+
+    def _fit_finals(self, entries: list[Caption], budget: int) -> list[str]:
+        # Measure the actual rich text including tags, fallback fonts and leading.
+        # Only commit the page offsets and timers once the layout is settled.
+        font = self._translated.font()
+        for rows in (2, 1):
+            blocks: list[str] = []
+            pages: list[tuple[_Lane, str, int]] = []
+            for entry in entries:
+                lane = self._lanes.get(entry.speaker) if self._sample is None else None
+                offset = lane.offset if lane else 0
+                page, used = caption_page(
+                    entry.translated[offset:],
+                    font,
+                    self._content_width() - 4,
+                    rows,
+                    self._prefix_width(entry.speaker, font),
+                )
+                blocks.append(self._tag_html(entry.speaker) + _rich(page))
+                if lane:
+                    pages.append((lane, page, offset + used))
+            self._translated.setText("<br>".join(blocks))
+            if self._translated.sizeHint().height() <= budget:
+                break
+        for lane, page, end in pages:
+            if lane.page_end != end:
+                lane.page_end = end
+                dwell = max(0.6, reading_time_s(page) / (1 + len(lane.queue)))
+                lane.dwell.start(int(dwell * 1000))
+        return blocks
+
+    def _layout_content(self) -> None:
+        entries, live = self._current_lines(), self._live_lines()
+        speakers = {e.speaker for e in entries} | {d for d, _ in live}
+        self._tagged = self.merged and len(speakers - {None}) > 1
+        budget = self.height() - 2 * _PAD_Y
+        blocks = self._fit_finals(entries, budget)
+        if blocks:
+            budget -= self._translated.sizeHint().height() + _SPACING
+
+        # Add secondary text only if it fits. A draft never displaces a final.
+        size = self._original_px() if entries else self._font_size
+        style = (
+            f"color: {self._text_rgba(160 if entries else 225)}; "
+            f"font-size: {size}px; background: transparent;"
+        )
+        if self._live.styleSheet() != style:
+            self._live.setStyleSheet(style)
+        self._live.setText("<br>".join(self._compact(self._live, text, sp) for sp, text in live))
+        if live and self._live.sizeHint().height() > budget:
+            self._live.clear()
+        if self._live.text():
+            budget -= self._live.sizeHint().height() + _SPACING
+
+        original = ""
+        if self._show_original and len(entries) == 1 and entries[0].original:
+            original = self._compact(self._original, entries[0].original)
+        self._original.setText(original)
+        if original and self._original.sizeHint().height() > budget:
+            self._original.clear()
+        if self._original.text():
+            budget -= self._original.sizeHint().height() + _SPACING
+        if self._show_original and len(entries) > 1:
+            bilingual = []
+            for entry, block in zip(entries, blocks, strict=True):
+                if entry.original:
+                    source = self._compact(self._original, entry.original)
+                    block = (
+                        f'<span style="font-size:{self._original_px()}px; font-weight:400">{source}</span><br>'
+                        + block
+                    )
+                bilingual.append(block)
+            base = self._translated.sizeHint().height()
+            self._translated.setText("<br>".join(bilingual))
+            extra = self._translated.sizeHint().height() - base
+            if extra > budget:
+                self._translated.setText("<br>".join(blocks))
+            else:
+                budget -= extra
+
+        history: list[str] = []
+        self._history_label.clear()
+        for old in reversed(self._history):
+            if budget <= 0 or not (entries or live):
+                break
+            item = self._compact(self._history_label, old.translated, old.speaker)
+            self._history_label.setText("<br>".join([item, *history]))
+            if self._history_label.sizeHint().height() > budget:
+                self._history_label.setText("<br>".join(history))
+                break
+            history.insert(0, item)
+
+        labels = (self._history_label, self._original, self._translated, self._live)
+        shown = [label for label in labels if label.text()]
+        for label in labels:
+            label.setVisible(bool(label.text()))
+        self._plate = QRect()
+        if shown:
+            width = min(self.width(), max(label.sizeHint().width() for label in shown) + 2 * _PAD_X)
+            # A fallback font can have taller leading than the configured family.
+            # Sacrifice padding before clipping a one-line-per-speaker layout.
+            content = (
+                sum(label.sizeHint().height() for label in shown) + (len(shown) - 1) * _SPACING
+            )
+            padding = max(0, min(_PAD_Y, (self.height() - content) // 2))
+            height = content + 2 * padding
+            top = 0 if self._direction == Direction.OUTBOUND else self.height() - height
+            self._plate = QRect((self.width() - width) // 2, top, width, height)
+            y = top + padding
+            for label in shown:
+                h = label.sizeHint().height()
+                label.setGeometry(0, y, self.width(), h)
+                y += h + _SPACING
+        self.update()
 
     def _archive(self, caption: Caption) -> None:
         if self._history_cap > 0 and caption.translated:
             self._history.append(caption)
 
-    def _render_current(self) -> None:
-        cur = self._current
-        self._original.setText(_rich(cur.original) if self._show_original else "")
-        trans = cur.translated or ("" if cur.original else "等待语音…")
-        self._translated.setText(self._tag_html(cur.speaker) + _rich(trans) if trans else "")
+    def _show_caption(self, lane: _Lane, caption: Caption) -> None:
+        if lane.current is not None:
+            self._archive(lane.current)
+        lane.current = caption
+        lane.offset = lane.page_end = 0
 
-    def _show_caption(self, caption: Caption) -> None:
-        if self._current.translated:
-            self._archive(self._current)
-        self._current = caption
-        self._render_current()
-        self._was_final = True
-        self._anim.stop()
-        self._anim.setStartValue(115)
-        self._anim.setEndValue(255)
-        self._anim.start()
-        dwell = reading_time_s(caption.translated)
-        if self._queue:
-            # Catch up while captions are waiting, but never below a glance.
-            dwell = max(0.6, dwell / (1 + len(self._queue)))
-        self._dwell_timer.start(int(dwell * 1000))
-        self._render_history()
-
-    def _advance_queue(self) -> None:
-        if self._queue:
-            self._show_caption(self._queue.popleft())
+    def _advance_queue(self, speaker: Direction | None) -> None:
+        lane = self._lanes[speaker]
+        if lane.current and 0 < lane.page_end < len(lane.current.translated):
+            lane.offset = lane.page_end
+        elif lane.queue:
+            self._show_caption(lane, lane.queue.popleft())
+        else:
+            return
+        self._wake()
+        lane.expiry.start()
+        self._render()
 
     def set_auto_hide(self, enabled: bool) -> None:
-        self._auto_hide = bool(enabled)
-        self._wake()
+        if self._auto_hide != enabled:
+            self._auto_hide = bool(enabled)
+            self._wake()
 
     def _wake(self) -> None:
         """Show the window fully and restart the idle countdown."""
         if self._fade.state() == QVariantAnimation.State.Running or self.windowOpacity() < 1.0:
             self._fade.stop()
             self.setWindowOpacity(1.0)
-        if self._auto_hide and self._locked:
+        if self._auto_hide and not self._adjusting:
             self._idle_timer.start()
         else:
             self._idle_timer.stop()
 
     def _fade_out_if_idle(self) -> None:
-        if not (self._auto_hide and self._locked):
+        if not self._auto_hide or self._adjusting:
             return
-        if self._queue or self._live_lines() or self._dwell_timer.isActive():
+        if any(lane.queue or lane.dwell.isActive() for lane in self._lanes.values()):
             self._idle_timer.start()
             return
         self._fade.stop()
@@ -556,23 +617,20 @@ class SubtitleOverlay(QWidget):
         self._fade.start()
 
     # Bound slots (not lambdas) so Qt drops them when the window is destroyed mid-animation.
-    def _on_anim_value(self, value: object) -> None:
-        self._set_translated_alpha(int(value))  # type: ignore[call-overload]
+    def _clear_after_fade(self) -> None:
+        for lane in self._lanes.values():
+            lane.expiry.stop()
+            lane.current = lane.draft = None
+        self._history.clear()
+        self._render()
 
     def _on_fade_value(self, value: object) -> None:
         self.setWindowOpacity(float(value))  # type: ignore[arg-type]
 
-    def _set_translated_alpha(self, alpha: int) -> None:
-        weight = 600 if self._was_final else 500
-        self._translated.setStyleSheet(
-            f"color: {self._text_rgba(alpha)}; "
-            f"font-size: {self._font_size}px; font-weight: {weight}; background: transparent;"
-        )
-
     def set_font_size(self, size: int) -> None:
-        self._base_font_size = max(12, min(72, int(size)))
-        self._sync_font_to_size(force=True)
-        self._render_history()
+        self._font_size = max(12, min(72, int(size)))
+        self._apply_style()
+        self._render()
 
     def set_opacity(self, opacity: float) -> None:
         self._opacity = max(0.0, min(1.0, float(opacity)))
@@ -587,9 +645,7 @@ class SubtitleOverlay(QWidget):
         self._bg_rgb = _parse_rgb(background_color, DEFAULT_BG_COLOR)
         self._font_family = (font_family or "").strip()
         self._apply_style()
-        self._render_current()
-        self._render_live()
-        self._render_history()
+        self._render()
         self.update()
 
     def _text_rgba(self, alpha: int) -> str:
@@ -603,33 +659,27 @@ class SubtitleOverlay(QWidget):
         return families
 
     def set_locked(self, locked: bool) -> None:
-        self._locked = locked
-        # Locked = click-through for gaming
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, locked)
-        self._wake()
-        if self._on_lock_changed:
-            self._on_lock_changed(self._key, locked)
-        self.update()
+        if locked:
+            self.end_adjustment()
+        else:
+            self.adjust(None)
 
     @property
     def key(self) -> str:
-        """Config key for this window's geometry and lock state."""
         return self._key
 
     def is_locked(self) -> bool:
-        return self._locked
-
-    def toggle_lock(self) -> None:
-        self.set_locked(not self._locked)
+        return not self._adjusting
 
     def restore_geometry_tuple(self, geom: tuple[int, int, int, int] | list[int]) -> None:
         if len(geom) != 4:
             return
         x, y, w, h = (int(v) for v in geom)
-        if w >= 200 and h >= 60 and x >= 0 and y >= 0:
-            self.setGeometry(x, y, w, h)
-            self._sync_font_to_size()
-            self._render_history()
+        if w >= 200 and h >= 60 and all(abs(v) < 2**30 for v in (x, y, w, h)):
+            rect = QRect(x, y, max(w, self.minimumWidth()), max(h, self.minimumHeight()))
+            self.setGeometry(
+                fit_to_screen(rect, [s.availableGeometry() for s in QGuiApplication.screens()])
+            )
 
     def get_geometry(self) -> tuple[int, int, int, int]:
         g = self.geometry()
@@ -643,7 +693,7 @@ class SubtitleOverlay(QWidget):
         menu = QMenu(self)
         if self._menu_style:
             menu.setStyleSheet(self._menu_style)
-        lock_action = menu.addAction("锁定（点击穿透）")
+        lock_action = menu.addAction("完成调整")
         menu.addSeparator()
         larger = menu.addAction("字体更大")
         smaller = menu.addAction("字体更小")
@@ -660,10 +710,10 @@ class SubtitleOverlay(QWidget):
         if chosen is None:
             return
         if chosen == lock_action:
-            self.toggle_lock()
+            self.end_adjustment()
         elif chosen in (larger, smaller):
             step = 2 if chosen == larger else -2
-            self._request_font_size(self._base_font_size + step)
+            self._request_font_size(self._font_size + step)
         elif chosen in opacity_actions:
             self._request_opacity(opacity_actions[chosen])
 
@@ -681,10 +731,23 @@ class SubtitleOverlay(QWidget):
             self.set_opacity(opacity)
 
     @override
+    def closeEvent(self, event: QCloseEvent | None) -> None:
+        # A queued timeout must never show a detached top-level window again.
+        self._idle_timer.stop()
+        self._fade.stop()
+        for lane in self._lanes.values():
+            lane.dwell.stop()
+            lane.expiry.stop()
+            lane.queue.clear()
+            lane.current = lane.draft = None
+        self._sample = None
+        self._history.clear()
+        super().closeEvent(event)
+
+    @override
     def resizeEvent(self, event: QResizeEvent | None) -> None:
         super().resizeEvent(event)
-        self._sync_font_to_size()
-        self._render_history()
+        self._layout_content()
 
     @override
     def sizeHint(self) -> QSize:
@@ -695,51 +758,23 @@ class SubtitleOverlay(QWidget):
         del event
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        rect = self.rect().adjusted(1, 1, -1, -1)
-
-        alpha = int(round(self._opacity * 255))
-        border = int(round(self._opacity * 28))
-        if self._hover and not self._locked:
-            # Keep a fully transparent plate grabbable while the pointer is over it
-            alpha = max(alpha, 70)
-            border = max(border, 60)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(*self._bg_rgb, alpha))
-        painter.drawRoundedRect(rect, 16, 16)
-
-        if border:
-            painter.setPen(QColor(255, 255, 255, border))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(rect, 16, 16)
-
-        if not self._locked:
-            # Resize handle
+        if self._adjusting:
+            rect = self.rect().adjusted(1, 1, -1, -1)
+            painter.setPen(QColor("#83CCFF"))
+            painter.setBrush(QColor(16, 28, 44, 100))
+            painter.drawRoundedRect(rect, 10, 10)
+            for n in (6, 10, 14):
+                painter.drawLine(
+                    rect.right() - n, rect.bottom() - 4, rect.right() - 4, rect.bottom() - n
+                )
+        if not self._plate.isEmpty():
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(255, 255, 255, 90))
-            painter.drawRoundedRect(
-                rect.right() - self._CORNER_SIZE + 2,
-                rect.bottom() - self._CORNER_SIZE + 2,
-                self._CORNER_SIZE - 4,
-                self._CORNER_SIZE - 4,
-                4,
-                4,
-            )
-
-    @override
-    def enterEvent(self, event: QEnterEvent | None) -> None:
-        self._hover = True
-        self.update()
-        super().enterEvent(event)
-
-    @override
-    def leaveEvent(self, event: QEvent | None) -> None:
-        self._hover = False
-        self.update()
-        super().leaveEvent(event)
+            painter.setBrush(QColor(*self._bg_rgb, round(self._opacity * 255)))
+            painter.drawRoundedRect(self._plate, 10, 10)
 
     @override
     def mousePressEvent(self, event: QMouseEvent | None) -> None:
-        if event is None or self._locked:
+        if event is None or not self._adjusting:
             return
         if event.button() == Qt.MouseButton.RightButton:
             self._show_menu(event.globalPosition().toPoint())
@@ -765,7 +800,7 @@ class SubtitleOverlay(QWidget):
 
     @override
     def mouseMoveEvent(self, event: QMouseEvent | None) -> None:
-        if event is None or self._locked:
+        if event is None or not self._adjusting:
             return
         if self._dragging:
             self.move(event.globalPosition().toPoint() - self._drag_offset)
@@ -794,15 +829,15 @@ class SubtitleOverlay(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent | None) -> None:
         del event
         if self._dragging or self._resizing:
+            self._fit_window()
             self._notify_geometry()
-            self._render_history()
         self._dragging = False
         self._resizing = False
         self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
 
     @override
     def mouseDoubleClickEvent(self, event: QMouseEvent | None) -> None:
-        if event is None or self._locked:
+        if event is None or not self._adjusting:
             return
         if event.button() == Qt.MouseButton.LeftButton:
-            self.toggle_lock()
+            self.end_adjustment()
