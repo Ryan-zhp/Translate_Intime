@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -30,6 +31,17 @@ _DIR_LABELS = {
 
 _APP_LOG_RETENTION_DAYS = 7
 _configured: tuple[Path, bool] | None = None
+
+
+def _console_sink(message: str) -> None:
+    """Write Unicode logs even when a Windows console uses a legacy code page."""
+    stream = sys.stdout
+    try:
+        stream.write(message)
+    except UnicodeEncodeError:
+        encoding = stream.encoding or "utf-8"
+        safe_message = message.encode(encoding, errors="backslashreplace").decode(encoding)
+        stream.write(safe_message)
 
 
 def _remove_old_app_logs(log_dir: Path) -> None:
@@ -59,7 +71,7 @@ def configure_logging(log_dir: Path, debug: bool = False) -> None:
         level=level,
         encoding="utf-8",
     )
-    logger.add(lambda msg: print(msg, end=""), level=level, colorize=True)
+    logger.add(_console_sink, level=level, colorize=True)
     _configured = (log_dir, debug)
 
 

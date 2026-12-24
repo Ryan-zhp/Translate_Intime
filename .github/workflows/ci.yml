@@ -34,7 +34,7 @@ jobs:
 
       - name: Install Linux audio libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y portaudio19-dev ffmpeg pulseaudio
+        run: sudo apt-get update && sudo apt-get install -y portaudio19-dev ffmpeg libegl1 pulseaudio
 
       # PortAudio's PulseAudio host API fails Pa_Initialize (and the sounddevice
       # import) when no server is running, so give it a null sink.

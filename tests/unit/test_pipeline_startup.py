@@ -162,6 +162,7 @@ def test_application_target_bypasses_endpoint_and_failure_keeps_mic(tmp_path, mo
             log_dir=str(tmp_path),
             translation_mode="economy",
             capture_backend="application",
+            economy_asr_backend="local",
             vad_enabled=False,
             vad_game_enabled=False,
         )

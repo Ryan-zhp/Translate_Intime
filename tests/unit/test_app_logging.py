@@ -34,3 +34,24 @@ def test_relative_log_dir_does_not_follow_working_directory(tmp_path, monkeypatc
     assert resolve_log_dir("logs") == PROJECT_ROOT / "logs"
     assert resolve_log_dir(str(tmp_path / "abs")) == tmp_path / "abs"
     assert resolve_log_dir("~/x") == Path.home() / "x"
+
+
+class _LegacyConsole:
+    encoding = "cp1252"
+
+    def __init__(self) -> None:
+        self.text = ""
+
+    def write(self, text: str) -> None:
+        text.encode(self.encoding)
+        self.text += text
+
+
+def test_console_sink_escapes_text_unsupported_by_windows_code_page(monkeypatch) -> None:
+    stream = _LegacyConsole()
+    monkeypatch.setattr(app_logger.sys, "stdout", stream)
+
+    app_logger._console_sink("字幕加载🙂\n")
+
+    assert "字幕" not in stream.text
+    assert "\\u5b57\\u5e55\\u52a0\\u8f7d\\U0001f642" in stream.text
