@@ -9,6 +9,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from src.audio.portaudio import sounddevice as _sounddevice
 from src.audio.pulse_env import temporary_pulse_sink
 from src.utils.audio_utils import (
     bytes_to_pcm16_array,
@@ -25,13 +26,6 @@ _WRITE_CHUNK_MS = 60
 # Backlog cap by audio duration; dropping finished translations is a last resort.
 _MAX_QUEUED_SECONDS = 30.0
 _VIRTUAL_DEVICE_MARKERS = ("cable", "voicemeeter", "vb-audio", "virtual")
-
-
-def _sounddevice() -> Any:
-    """Import PortAudio bindings only when playback/device access is requested."""
-    import sounddevice
-
-    return sounddevice
 
 
 def _stream_latency(stream: Any) -> float:
@@ -61,10 +55,12 @@ class AudioPlayer:
 
     def __init__(self, device_id: int | str | None = None) -> None:
         self.device_id = device_id
+        self.expected_device_name = ""
         self._queue: Queue[tuple[_Generation, bytes, Callable[[], None] | None]] = Queue()
         self.on_error: Callable[[Exception], None] | None = None
         self.live_input = False
         self._pinned = False
+        self._close_failed = False
         self._queued_bytes = 0
         self._generation = 0
         self._game_generation = 0
@@ -86,34 +82,16 @@ class AudioPlayer:
         self.on_reference: Callable[[np.ndarray, float, bool], None] | None = None
 
     def _query_device(self) -> None:
-        """查询目标设备的实际采样率和声道数，优先升级到 WASAPI 2ch 版本。"""
+        """Read the selected endpoint; host API preference belongs to device listing.
+
+        A matching display name alone does not identify the same device.
+        """
+        if isinstance(self.device_id, str):
+            return
         try:
             sd = _sounddevice()
-            dev = self.device_id
-            if isinstance(dev, str):
-                # Linux Pulse sink 名称，无法直接查询
-                return
-            if dev is None:
-                dev = sd.default.device[1]
+            dev = self.device_id if self.device_id is not None else sd.default.device[1]
             info = sd.query_devices(dev)
-            api_idx = info.get("hostapi", -1)
-            ch = int(info.get("max_output_channels", 2))
-            name = info.get("name", "")
-
-            # 如果选中的是 MME/DirectSound 且声道 > 2，查找同名的 WASAPI 2ch 版本
-            api_name = ""
-            if api_idx >= 0:
-                with contextlib.suppress(Exception):
-                    api_name = sd.query_hostapis(api_idx).get("name", "")
-
-            if api_name in ("MME", "Windows DirectSound") and ch > 2:
-                wasapi_dev = self._find_wasapi_device(name)
-                if wasapi_dev is not None:
-                    logger.info(f"设备升级: [{dev}] {api_name} {ch}ch → [{wasapi_dev}] WASAPI 2ch")
-                    self.device_id = wasapi_dev
-                    dev = wasapi_dev
-                    info = sd.query_devices(dev)
-
             self._device_sr = int(info.get("default_samplerate", _TTS_SR))
             self._device_ch = min(max(int(info.get("max_output_channels", 2)), 1), 2)
             self._device_name = str(info.get("name", ""))
@@ -121,52 +99,21 @@ class AudioPlayer:
             pass
 
     @staticmethod
-    def _find_wasapi_device(name: str) -> int | None:
-        """查找同名设备的 WASAPI 2ch 版本。"""
-        try:
-            sd = _sounddevice()
-            for i, d in enumerate(sd.query_devices()):
-                if d.get("max_output_channels", 0) != 2:
-                    continue
-                if d.get("name", "") != name:
-                    continue
-                api_idx = d.get("hostapi", -1)
-                if api_idx < 0:
-                    continue
-                api_name = sd.query_hostapis(api_idx).get("name", "")
-                if api_name == "Windows WASAPI":
-                    return i
-        except Exception:
-            pass
-        return None
-
-    @staticmethod
     def list_devices() -> list[dict[str, Any]]:
         """Return a list of available audio output devices.
 
-        De-duplicates PortAudio's MME/DirectSound/WASAPI/WDM-KS variants per
-        endpoint, picks the highest-quality host-API variant, and keeps the
-        longest (untruncated) name so Voicemeeter/VB-Cable names are readable.
+        Only unambiguous Windows host-API variants share a list entry.
         """
-        try:
-            from src.audio.device_listing import list_output_devices
+        from src.audio.device_listing import list_output_devices
 
-            return list_output_devices()
-        except Exception:
-            # Fallback: plain sounddevice enumeration if the helper is missing.
-            sd = _sounddevice()
-            devices: list[dict[str, Any]] = []
-            for i, info in enumerate(sd.query_devices()):
-                if info.get("max_output_channels", 0) > 0:
-                    devices.append(
-                        {
-                            "index": i,
-                            "name": info.get("name", ""),
-                            "channels": info.get("max_output_channels", 0),
-                            "sample_rate": int(info.get("default_samplerate", 44100)),
-                        }
-                    )
-            return devices
+        return list_output_devices()
+
+    @property
+    def pinned_pid(self) -> int | None:
+        from src.audio.pinned_output import PinnedOutput
+
+        stream = self._stream
+        return stream.proc.pid if isinstance(stream, PinnedOutput) and stream.active else None
 
     def pin_output(self) -> None:
         """Open the selected endpoint now. Never reopen a lost live route by index."""
@@ -188,7 +135,12 @@ class AudioPlayer:
             return
         self._running = True
         self._thread = threading.Thread(target=self._playback_loop, daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._running = False
+            self._thread = None
+            raise
         logger.info(
             f"Audio player started: device={self.device_id!r} "
             f"sr={self._device_sr} ch={self._device_ch}"
@@ -200,12 +152,23 @@ class AudioPlayer:
         self.clear_queue()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
-            self._thread = None
+            if not self._thread.is_alive():
+                self._thread = None
         # A play() that raced with stop() must not linger: is_playing would stay
         # True (keeping the mic muted) and the stale speech would play on restart.
         self.clear_queue()
         self._close_stream()
         logger.info("Audio player stopped")
+
+    @property
+    def released(self) -> bool:
+        """Check after stop; an unconfirmed close must not authorize endpoint reuse."""
+        return (
+            not self._running
+            and not self._close_failed
+            and self._stream is None
+            and (self._thread is None or not self._thread.is_alive())
+        )
 
     def clear_queue(self) -> None:
         """Drop pending playback and stop the current segment within one write chunk."""
@@ -215,15 +178,23 @@ class AudioPlayer:
 
     def discard_pending(self, *, preserve_game: bool = False) -> None:
         """Invalidate writes without touching the audio driver on the caller thread."""
+        self._discard_sources(mic=True, game=not preserve_game)
+
+    def discard_game(self) -> None:
+        """Cancel game playback without interrupting the microphone on a shared stream."""
+        self._discard_sources(mic=False, game=True)
+
+    def _discard_sources(self, *, mic: bool, game: bool) -> None:
         with self._state_lock:
-            self._generation += 1
-            if not preserve_game:
+            if mic:
+                self._generation += 1
+            if game:
                 self._game_generation += 1
-            # The consumer also pops under this condition, so retained game audio
-            # stays in order even if a microphone mute races the playback thread.
+            # The consumer also pops under this condition, so the other source
+            # stays in order even when cancellation races the playback thread.
             for _ in range(self._queue.qsize()):
                 item = self._queue.get_nowait()
-                if preserve_game and item[0].game:
+                if self._is_current(item[0]):
                     self._queue.put_nowait(item)
                 else:
                     self._queued_bytes -= len(item[1])
@@ -354,6 +325,7 @@ class AudioPlayer:
     def set_device(self, device_id: int | str | None) -> None:
         """Change the output device."""
         self.device_id = device_id
+        self.expected_device_name = ""
         self._query_device()
         self._close_stream()
 
@@ -405,17 +377,17 @@ class AudioPlayer:
                     generation is not None and not self._is_current(generation)
                 ):
                     return False
+                on_reference = self.on_reference
                 underflowed = bool(stream.write(frames[start:end]))
                 latency = _stream_latency(stream)
-            if (
-                start == 0
-                and on_first_write is not None
-                and (generation is None or self._is_current(generation))
-            ):
+            # A blocked last write can return after cancellation. It must not
+            # publish a first write, reference or completion into a new session.
+            if generation is not None and not self._is_current(generation):
+                return False
+            if start == 0 and on_first_write is not None:
                 with contextlib.suppress(Exception):
                     on_first_write()
-            on_reference = self.on_reference
-            if on_reference is not None:
+            if on_reference is not None and on_reference is self.on_reference:
                 r0 = start * _TTS_SR // self._device_sr
                 r1 = end * _TTS_SR // self._device_sr
                 with contextlib.suppress(Exception):
@@ -434,6 +406,7 @@ class AudioPlayer:
             stream = self._stream
             if stream is None:
                 return
+            on_reference = self.on_reference
             try:
                 underflowed = bool(stream.write(frames))
                 latency = _stream_latency(stream)
@@ -444,8 +417,7 @@ class AudioPlayer:
                     self.on_error(exc)
                 self._close_stream_locked()
                 return
-        on_reference = self.on_reference
-        if on_reference is not None:
+        if on_reference is not None and on_reference is self.on_reference:
             with contextlib.suppress(Exception):
                 silence = np.zeros(_TTS_SR * _WRITE_CHUNK_MS // 1000, dtype=np.float32)
                 on_reference(silence, time.monotonic() + latency, underflowed)
@@ -462,9 +434,19 @@ class AudioPlayer:
         sd = _sounddevice()
         device = self._resolve_device()
         key = (device, self._device_sr, self._device_ch)
-        if self._stream is not None and self._stream_key == key and self._stream.active:
-            return self._stream
+        if self._stream is not None and self._stream_key == key:
+            if self._stream.active:
+                return self._stream
+            # A hot-plug can reassign an index or name to another endpoint.
+            # Only the system-default route may follow that change automatically.
+            if self.device_id is not None:
+                raise OSError("所选音频输出已断开。")
         self._close_stream_locked()
+        # Ordinary playback opens lazily, possibly long after the UI scan.
+        if device is not None and self.expected_device_name:
+            info = sd.query_devices(device)
+            if info.get("name") != self.expected_device_name or not info.get("max_output_channels"):
+                raise OSError("输出设备已变化，请刷新并重新选择。")
         pulse_sink = self.device_id if isinstance(self.device_id, str) else None
         with temporary_pulse_sink(pulse_sink):
             self._stream = sd.OutputStream(
@@ -473,7 +455,7 @@ class AudioPlayer:
                 dtype="float32",
                 device=device,
             )
-        self._stream.start()
+            self._stream.start()
         self._stream_key = key
         logger.info(
             f"Audio output stream opened: device={self.device_id!r} "
@@ -495,5 +477,8 @@ class AudioPlayer:
                     stream.abort()
                 else:
                     stream.stop()
-            with contextlib.suppress(Exception):
+            try:
                 stream.close()
+            except Exception as exc:
+                self._close_failed = True
+                logger.warning(f"Audio output close failed: {exc}")

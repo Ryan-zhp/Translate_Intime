@@ -10,14 +10,17 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 
+from src.audio.portaudio import sounddevice
 from src.audio.pulse_env import temporary_pulse_sink
 from src.utils.logger import logger
+
+if TYPE_CHECKING:
+    import sounddevice as sd
 
 AUDIO_EXTENSIONS = {
     ".mp3",
@@ -216,10 +219,10 @@ def _prepare_playback_data(
 def _query_output_format(device_id: int | str | None, source_rate: int) -> tuple[int, int]:
     query_id: int | None = device_id if isinstance(device_id, int) else None
     if device_id is None:
-        query_id = int(sd.default.device[1])
+        query_id = int(sounddevice().default.device[1])
     if query_id is None or query_id < 0:
         return source_rate, 2
-    info = sd.query_devices(query_id)
+    info = sounddevice().query_devices(query_id)
     output_rate = int(info.get("default_samplerate", source_rate) or source_rate)
     output_channels = min(max(int(info.get("max_output_channels", 2)), 1), 2)
     return output_rate, output_channels
@@ -285,6 +288,10 @@ class MusicSharePlayer:
         self._play_data: np.ndarray | None = None  # 重采样后的播放数据
         self._prepared_format: tuple[int, int] | None = None
         self._last_progress_at = 0.0
+
+    @property
+    def has_open_stream(self) -> bool:
+        return self._stream is not None
 
     @property
     def is_playing(self) -> bool:
@@ -382,6 +389,8 @@ class MusicSharePlayer:
         self._play_data = play_data
         self._last_progress_at = 0.0
 
+        sd = sounddevice()
+
         def callback(
             outdata: np.ndarray,
             frames: int,
@@ -440,7 +449,7 @@ class MusicSharePlayer:
                     callback=callback,
                     finished_callback=self._on_stream_finished,
                 )
-            self._stream.start()
+                self._stream.start()
             logger.info(
                 f"Music share playing: {self._path} → device={self._device!r} "
                 f"source_sr={self._sr} source_ch={self._data.shape[1]} "

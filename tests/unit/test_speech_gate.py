@@ -123,3 +123,56 @@ def test_rms_partial_frame_does_not_count_as_a_full_confirmation_block():
     for frame in frames[:-1]:
         assert not gate.process(frame).passed
     assert gate.process(frames[-1]).preroll == b"".join(frames[:-1])
+
+
+def test_quiet_game_compensation_only_reaches_silero() -> None:
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    model = Mock()
+    model.is_available.return_value = True
+    model.prob.return_value = 0.1
+    aux = model.new_stream.return_value
+    aux.prob.side_effect = lambda x: float(x.max() > 0.01)
+    game = SpeechGate(profile="game", silero_engine=model, open_ms=80, preroll_ms=0)
+    quiet = _pcm(64, 512)
+    assert not game.process(quiet * 6).passed
+    result = game.process(quiet)
+    assert result.opened_now and result.preroll == quiet * 6
+    assert game.stats().rms == pytest.approx(64 / 32768)
+    np.testing.assert_allclose(aux.prob.call_args.args[0], 8 * 64 / 32768)
+    np.testing.assert_allclose(model.prob.call_args.args[0], 64 / 32768)
+    mic = SpeechGate(profile="mic", silero_engine=model)
+    assert not mic.process(quiet).passed
+    game.process(_pcm(16000, 512))
+    game.process(quiet)
+    game.process(_pcm(0, 512 * 120))
+    aux.reset.assert_called()
+    game.process(quiet)
+    assert model.new_stream.call_count == 1 and aux.prob.call_count < model.prob.call_count
+    np.testing.assert_allclose(aux.prob.call_args.args[0], 8 * 64 / 32768)
+
+
+def test_auxiliary_error_does_not_disable_primary_silero() -> None:
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.is_available.return_value = True
+    model.prob.return_value = 0.6
+    model.new_stream.return_value.prob.side_effect = RuntimeError("failed")
+    gate = SpeechGate(profile="game", silero_engine=model)
+    assert gate.process(_pcm(100, 1536)).passed
+    assert gate.backend == "silero" and model.prob.call_count == 3
+    assert model.new_stream.return_value.prob.call_count == 1
+
+
+def test_weak_or_interrupted_quiet_evidence_does_not_open_game_gate() -> None:
+    from unittest.mock import Mock
+
+    model = Mock()
+    model.is_available.return_value = True
+    model.prob.return_value = 0.1
+    model.new_stream.return_value.prob.side_effect = [0.89] * 10 + [0.95] * 4 + [0.2] + [0.95] * 4
+    gate = SpeechGate(profile="game", silero_engine=model, open_ms=20)
+    assert not gate.process(_pcm(100, 512 * 19)).passed

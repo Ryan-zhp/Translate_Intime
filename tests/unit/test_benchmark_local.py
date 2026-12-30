@@ -120,3 +120,57 @@ def test_custom_corpus_rejects_duplicate_audio_cross_language_and_empty_referenc
         corpus.write_text("\n".join(r.model_dump_json() for r in rows), encoding="utf-8")
         with pytest.raises(ValueError):
             bench.lines("en", corpus)
+
+
+def test_transcripts_are_not_translation_labels(tmp_path):
+    corpus = tmp_path / "test.jsonl"
+    corpus.write_text(
+        "\n".join(
+            bench.Line(id=lang, lang=lang, text=text).model_dump_json()
+            for lang, text in [
+                ("en", "Hello"),
+                ("zh", "你好"),
+                ("ja", "こんにちは"),
+                ("ko", "안녕하세요"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert [r.lang for r in bench.lines("both", corpus)] == ["en", "zh"]
+    assert len(bench.lines("all", corpus)) == 4
+    with pytest.raises(ValueError, match="纯转写"):
+        bench.samples("nllb", None, "all", corpus)
+    row = bench.lines("ko", corpus)[0]
+    report = bench.measure([bench.Sample(row, bytes(32000))], lambda _: "안녕", False)
+    assert report["metric"] == "CER" and report["errors"] == 3
+
+
+def test_model_only_bypasses_nllb_shortcuts_without_changing_production(monkeypatch):
+    from src.engines.pipeline import nllb_mt
+
+    mt = nllb_mt.NllbCt2Mt(auto_download=False)
+    mt._started = mt._ready = True
+    infer = Mock(return_value="模型输出")
+    monkeypatch.setattr(mt, "_translate_locked", infer)
+    monkeypatch.setattr(nllb_mt, "translate_callout", lambda *_: "快捷输出")
+    monkeypatch.setattr(bench, "verified_mt", lambda _: mt)
+    sample = bench.samples("nllb", None, "en")[0]
+    assert mt.translate(sample.line.text, source_lang="en", target_lang="zh") == "快捷输出"
+    infer.assert_not_called()
+    assert bench.backend("nllb").infer(sample) == "模型输出"
+    infer.assert_called_once()
+
+
+def test_multilingual_contrast_fixture_uses_the_intended_translation_targets(monkeypatch):
+    corpus = bench.CORPUS.with_name("local_callout_contrast.jsonl")
+    items = bench.samples("hy-mt3-1.8b", None, "all", corpus)
+    translator = Mock()
+    monkeypatch.setattr(bench, "verified_mt", lambda _: translator)
+    runner = bench.backend("hy-mt3-1.8b")
+    assert len(items) == 16
+    for sample in items:
+        runner.infer(sample)
+        assert translator.translate.call_args.kwargs == {
+            "source_lang": sample.line.lang,
+            "target_lang": "en" if sample.line.lang == "zh" else "zh",
+        }

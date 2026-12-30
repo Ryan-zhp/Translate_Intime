@@ -12,6 +12,18 @@ from src.models.enums import Direction
 EngineMode = Literal["volc", "economy"]
 
 
+@dataclass(frozen=True, slots=True)
+class CaptionUpdate:
+    """One atomic local caption. Generation is scoped to a direction and session."""
+
+    session: int
+    generation: int
+    source: str
+    translation: str = ""
+    final: bool = False
+    source_at: float | None = None
+
+
 @dataclass
 class EngineCallbacks:
     """Pipeline-owned callbacks; engines only own transport."""
@@ -28,6 +40,10 @@ class EngineCallbacks:
     on_channel_lost: Callable[[Direction, str], None] | None = None
     write_metrics: WriteMetrics | None = None
     on_traced_audio: Callable[[Direction, bytes, AudioTrace], None] | None = None
+    # Split callbacks remain available for streaming transports and legacy consumers.
+    on_caption: Callable[[Direction, CaptionUpdate], None] | None = None
+    # Continuations and multi-sentence chunks have a session but no first-write trace.
+    on_session_audio: Callable[[Direction, bytes, int], None] | None = None
 
 
 class TranslationEngine(Protocol):

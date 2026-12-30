@@ -21,7 +21,8 @@ pycaw>=20240210; platform_system=="Windows"
 # Economy mode DashScope: Fun-ASR / Paraformer ASR and CosyVoice TTS
 dashscope>=1.20
 # Economy local ASR (Zipformer / SenseVoice) and MeloTTS via sherpa-onnx
-sherpa-onnx>=1.10
+sherpa-onnx==1.13.4
+sherpa-onnx-core==1.13.4
 # Economy local ASR (faster-whisper, CTranslate2 加速 Whisper)
 faster-whisper>=1.0
 # Economy ASR: Windows Live Captions (UI Automation, 仅 Win11 22H2+)
@@ -38,7 +39,7 @@ kokoro-onnx>=0.6.1
 misaki[zh]>=0.9.4
 # Resource monitoring (CPU/RAM) and NVIDIA GPU monitoring
 psutil>=5.9
-pynvml>=11.0
+nvidia-ml-py>=12.0
 # Optional Chinese G2P for Kokoro v1.1-zh: pip install 'misaki[zh]'
 # Optional local MT fallback (heavy): pip install argostranslate
 # Optional offline TTS fallback: pip install pyttsx3

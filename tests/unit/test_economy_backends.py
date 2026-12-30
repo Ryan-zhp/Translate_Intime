@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 from src.engines.base import EngineCallbacks
 from src.engines.pipeline.asr import UnconfiguredAsr
 from src.engines.pipeline.engine import EconomyPipelineEngine
+from src.engines.pipeline.model_catalog import SENSEVOICE
 from src.engines.pipeline.mt import UnconfiguredMt
 from src.engines.pipeline.tts import UnconfiguredTts
 from src.models.config import AppConfigModel
@@ -1133,6 +1134,33 @@ def _preview_engine(tmp_path, asr, mt=None, **config):
     return engine
 
 
+def test_new_pending_utterance_reserves_generation_before_old_final(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    engine = _preview_engine(tmp_path, _MockAsr("stable"))
+    published = []
+    engine._publish_caption = lambda *args, **kwargs: published.append((args, kwargs))
+    engine._whole_recognition = lambda *_args: None
+    d = Direction.INBOUND
+    job = _Job(d, _pcm_ms(100), "en", "zh", False)
+    start = engine._preview_gen[d]
+
+    try:
+        engine._buffer_recognized_text(job, "first phrase")
+        reserved = engine._preview_gen[d]
+        assert reserved == start + 1
+        assert published[-1][0][2] == reserved
+
+        engine._buffer_recognized_text(job, "first phrase continues")
+        assert engine._preview_gen[d] == reserved
+
+        pending = engine._pending_text.pop(d)
+        engine._commit(d, pending)
+        assert published[-1][1]["final"] and published[-1][0][2] == reserved
+    finally:
+        engine.close()
+
+
 def test_live_preview_shows_partial_without_committing(tmp_path):
     engine = _preview_engine(tmp_path, _MockAsr("we push mid"))
     from src.engines.pipeline.engine import _Job
@@ -1535,7 +1563,7 @@ def test_preview_throttles_slow_translation_and_recovers_after_fast_finals(tmp_p
 def test_caption_timing_uses_first_buffered_pcm_and_matching_preview(tmp_path):
     from unittest.mock import patch
 
-    from src.core.latency import CaptionSample, WriteMetrics
+    from src.core.latency import CaptionSample, FirstTranslation, WriteMetrics
 
     d = Direction.INBOUND
     engine = _preview_engine(tmp_path, _MockAsr("go now"))
@@ -1565,7 +1593,9 @@ def test_caption_timing_uses_first_buffered_pcm_and_matching_preview(tmp_path):
         engine.finish_utterance(d)
         clock.monotonic.return_value = 12.0
         engine._process_job(engine._lane[d].jobs.get_nowait())
-        assert metrics.captions(d) == (CaptionSample(1000, 1250, 2250),)
+        assert metrics.captions(d) == (
+            CaptionSample(1000, 1250, 2250, True, FirstTranslation(0, 0, 0, 0, 250)),
+        )
         assert not metrics.snapshot(d)
         assert "首译 1250" in metrics.summary()
         metrics.reset(d)
@@ -1842,7 +1872,7 @@ def test_shared_recognizer_serializes_preview_and_final_across_channels(tmp_path
         assert lane.busy.wait(1)
         assert lane.decode.locked()
         shared.release.set()
-        _wait_until(lambda: not lane.jobs.unfinished_tasks)
+        _wait_until(lambda: not lane.jobs.unfinished_tasks and not engine.pending_translations(mic))
         assert [len(pcm) // 32 for pcm, _ in shared.calls] == [900, 200]
         assert any(
             c.args[0] == mic and c.args[2]
@@ -1916,10 +1946,17 @@ def test_duplex_restart_skips_queued_and_running_old_audio_without_metrics(tmp_p
             engine.send_pcm(d, _pcm_ms(size))
             engine.finish_utterance(d)
         game.release.set()
-        _wait_until(lambda: not engine._lane[d].jobs.unfinished_tasks)
+        _wait_until(
+            lambda: not engine._lane[d].jobs.unfinished_tasks and not engine.pending_translations(d)
+        )
         assert [len(pcm) // 32 for pcm, _ in game.calls] == [100, 140, 160]
         assert engine._callbacks.on_translated_text.call_count == 2
-        assert engine._callbacks.on_source_text.call_count == 4
+        # A draft can be suppressed while the preceding final owns this direction.
+        assert 2 <= engine._callbacks.on_source_text.call_count <= 4
+        assert all(
+            call.args == (d, "Game audio", False)
+            for call in engine._callbacks.on_source_text.call_args_list
+        )
     finally:
         game.release.set()
         engine.close()
@@ -2115,3 +2152,847 @@ def test_pause_decode_yields_to_voice_activity_and_other_finals(tmp_path):
         engine.notify_pcm_pending(d)
         engine._preview_once(d)
         assert len(game.calls) == 1
+
+
+def test_vad_mic_short_tail_leaves_buffer_once_before_next_sentence(tmp_path):
+    from unittest.mock import patch
+
+    d = Direction.OUTBOUND
+    engine = _preview_engine(tmp_path, _MockAsr(), vad_enabled=True, mic_mode="continuous")
+    engine._active.add(d)
+    tail = _pcm_ms(120)
+    with patch("src.engines.pipeline.utterance.time") as clock:
+        clock.monotonic.return_value = 10
+        engine.send_pcm(d, tail)
+        clock.monotonic.return_value = 10.25
+        engine.notify_pcm_pending(d)
+        clock.monotonic.return_value = 10.4
+        engine._poll_active_buffers((d,))
+        assert engine._buffers[d].has_audio
+        clock.monotonic.return_value = 11
+        engine._poll_active_buffers((d,))
+        assert not engine._buffers[d].has_audio
+        jobs = engine._lane[d].jobs
+        job = jobs.get_nowait()
+        assert job.pcm == tail and job.last_pcm == 10
+        engine._poll_active_buffers((d,))
+        engine.send_pcm(d, _pcm_ms(500))
+        assert jobs.empty() and engine._buffers[d].snapshot() == _pcm_ms(500)
+
+
+def test_hold_and_unfiltered_mic_keep_minimum_until_explicit_release(tmp_path):
+    from unittest.mock import patch
+
+    d = Direction.OUTBOUND
+    for mode, enabled in (("hold", True), ("continuous", False), ("direct", True)):
+        engine = _preview_engine(tmp_path, _MockAsr(), vad_enabled=enabled, mic_mode=mode)
+        engine._active.add(d)
+        with patch("src.engines.pipeline.utterance.time") as clock:
+            clock.monotonic.return_value = 5
+            engine.send_pcm(d, _pcm_ms(120))
+            clock.monotonic.return_value = 6
+            engine._poll_active_buffers((d,))
+            assert engine._lane[d].jobs.empty() and engine._buffers[d].has_audio
+            engine.finish_utterance(d)
+            assert engine._lane[d].jobs.get_nowait().pcm == _pcm_ms(120)
+
+
+def test_preview_never_queues_behind_busy_translation(tmp_path):
+    engine = _preview_engine(tmp_path, _MockAsr("go now"))
+    done = threading.Event()
+
+    def preview():
+        engine._preview_once(Direction.INBOUND)
+        done.set()
+
+    thread = threading.Thread(target=preview)
+    try:
+        with engine._mt_lock:
+            thread.start()
+            assert done.wait(1), "preview waited on another translation"
+            engine._callbacks.on_source_text.assert_called_once()
+            engine._callbacks.on_translated_text.assert_not_called()
+            assert not engine._mt.calls
+    finally:
+        thread.join(2)
+    engine.finish_utterance(Direction.INBOUND)
+    engine._process_job(engine._lane[Direction.INBOUND].jobs.get_nowait())
+    engine._callbacks.on_translated_text.assert_called_once_with(
+        Direction.INBOUND, "T(go now)", True
+    )
+
+
+def test_local_translation_does_not_block_next_decode_or_mispair_captions(tmp_path):
+    d = Direction.INBOUND
+    game = _MockAsr("first")
+    engine = _duplex_engine(tmp_path, game, _MockAsr(), economy_live_preview=False)
+    started, release, decoded = threading.Event(), threading.Event(), threading.Event()
+    events = []
+
+    def decode(pcm, *, language):
+        if not started.is_set():
+            return "first"
+        decoded.set()
+        return "second"
+
+    def translate(text, **kwargs):
+        if text == "first":
+            started.set()
+            assert release.wait(5)
+        return f"t:{text}"
+
+    game.recognize = decode
+    engine._mt.translate = translate
+    engine._callbacks.on_source_text.side_effect = lambda _, text, done: events.append(
+        ("source", text)
+    )
+    engine._callbacks.on_translated_text.side_effect = lambda _, text, done: events.append(
+        ("final", text)
+    )
+    try:
+        assert engine.start_direction(d)
+        engine.send_pcm(d, _pcm_ms(200))
+        engine.finish_utterance(d)
+        assert started.wait(1)
+        engine.send_pcm(d, _pcm_ms(300))
+        engine.finish_utterance(d)
+        assert decoded.wait(1), "ASR blocked by previous translation"
+        assert ("source", "second") not in events
+        release.set()
+        _wait_until(lambda: ("final", "t:second") in events)
+        assert [events[i - 1][1] for i, e in enumerate(events) if e[0] == "final"] == [
+            "first",
+            "second",
+        ]
+        assert [v for k, v in events if k == "final"] == ["t:first", "t:second"]
+    finally:
+        release.set()
+        engine.close()
+
+
+def test_queued_mt_restart_discards_old_inflight_and_waiting_text(tmp_path):
+    d = Direction.INBOUND
+    asr = _MockAsr("old")
+    engine = _duplex_engine(tmp_path, asr, _MockAsr(), economy_live_preview=False)
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def translate(text, **kwargs):
+        calls.append(text)
+        started.set()
+        assert release.wait(4)
+        return text
+
+    engine._mt.translate = translate
+    try:
+        assert engine.start_direction(d)
+        for _ in range(2):
+            engine.send_pcm(d, _pcm_ms(200))
+            engine.finish_utterance(d)
+        assert started.wait(1)
+        _wait_until(lambda: engine.pending_translations(d) == 2)
+        assert engine.pending_translations(d) == 2
+        with engine._mt_jobs.mutex:
+            assert not engine._mt_jobs.queue[0].pending.pcm
+        engine.stop_direction(d)
+        assert engine.start_direction(d)
+        asr._text = "fresh"
+        engine.send_pcm(d, _pcm_ms(200))
+        engine.finish_utterance(d)
+        release.set()
+        _wait_until(lambda: engine._callbacks.on_translated_text.called)
+        assert calls == ["old", "fresh"]
+        engine._callbacks.on_translated_text.assert_called_once_with(d, "fresh", True)
+    finally:
+        release.set()
+        engine.close()
+    assert engine.pending_translations(d) == 0 and not engine._mt_jobs.unfinished_tasks
+
+
+def test_queued_mt_retries_only_untranslated_suffix_before_later_turn(tmp_path):
+    d = Direction.INBOUND
+    asr = _MockAsr("First sentence. Second sentence.")
+    engine = _duplex_engine(tmp_path, asr, _MockAsr(), economy_live_preview=False)
+    calls = []
+    waiting = threading.Event()
+
+    def translate(text, **kwargs):
+        calls.append(text)
+        if len(calls) == 2:
+            engine._mt.warming_up = True
+            waiting.set()
+            return None
+        return text
+
+    engine._mt.translate = translate
+    try:
+        assert engine.start_direction(d)
+        engine.send_pcm(d, _pcm_ms(300))
+        engine.finish_utterance(d)
+        assert waiting.wait(1)
+        asr._text = "Last sentence."
+        engine.send_pcm(d, _pcm_ms(300))
+        engine.finish_utterance(d)
+        _wait_until(lambda: len(asr.calls) == 2)
+        assert len(asr.calls) == 2
+        engine._mt.warming_up = False
+        _wait_until(lambda: engine._callbacks.on_translated_text.call_count == 3)
+        assert calls == [
+            "First sentence.",
+            "Second sentence.",
+            "Second sentence.",
+            "Last sentence.",
+        ]
+        assert [c.args[1] for c in engine._callbacks.on_translated_text.call_args_list] == [
+            "First sentence.",
+            "Second sentence.",
+            "Last sentence.",
+        ]
+    finally:
+        engine.close()
+
+
+def test_close_drains_full_translation_queue_after_native_call_returns(tmp_path, monkeypatch):
+    d = Direction.INBOUND
+    engine = _duplex_engine(tmp_path, _MockAsr("slow"), _MockAsr(), economy_live_preview=False)
+    started, release = threading.Event(), threading.Event()
+
+    def translate(text, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return text
+
+    engine._mt.translate = translate
+    try:
+        assert engine.start_direction(d)
+        for _ in range(6):
+            engine.send_pcm(d, _pcm_ms(300))
+            engine.finish_utterance(d)
+        assert started.wait(1)
+        _wait_until(lambda: engine.pending_translations(d) == 6)
+        assert engine.pending_translations(d) == 6 and engine._mt_jobs.full()
+        worker = engine._mt_worker
+        join = worker.join
+        monkeypatch.setattr(
+            worker, "join", lambda timeout=None: join() if timeout is None else None
+        )
+        engine.close()
+        assert engine._mt.started and not engine.start_direction(d)
+    finally:
+        release.set()
+        engine.close()
+    _wait_until(lambda: not engine._mt.started)
+    assert not worker.is_alive() and not engine._mt.started
+    assert not engine._mt_jobs.unfinished_tasks and engine.pending_translations(d) == 0
+    engine._callbacks.on_translated_text.assert_not_called()
+
+
+def test_busy_mt_retries_first_draft_without_redecoding_or_queuing(tmp_path):
+    d = Direction.INBOUND
+    asr = _MockAsr("go now")
+    engine = _preview_engine(tmp_path, asr)
+    with engine._mt_lock:
+        engine._preview_once(d)
+    snapshot = engine.inference.profile(d)["preview_events"]
+    assert snapshot["first_source"] == snapshot["lock_busy"] == 1
+    engine._lane[d].waiting_for_mt.set()
+    engine._preview_once(d)
+    assert not engine._mt.calls
+    engine._lane[d].waiting_for_mt.clear()
+    engine._preview_once(d)
+    engine._preview_once(d)
+    assert snapshot["retry_shown"] == 0
+    assert engine.inference.profile(d)["preview_events"]["retry_shown"] == 1
+    assert engine._mt.calls == ["go now"]
+    assert len(asr.calls) == 1
+    engine._callbacks.on_translated_text.assert_called_once_with(d, "T(go now)", False)
+
+
+def test_skipped_preview_expires_on_commit_and_timeout(tmp_path):
+    d = Direction.INBOUND
+    engine = _preview_engine(tmp_path, _MockAsr("go now"))
+    with engine._mt_lock:
+        engine._preview_once(d)
+    engine._preview_state[d].at -= 5
+    engine._preview_once(d)
+    assert engine.inference.profile(d)["preview_events"]["retry_expired"] == 1
+    assert not engine._mt.calls
+    engine.finish_utterance(d)
+    engine._process_job(engine._lane[d].jobs.get_nowait())
+    engine._preview_once(d)
+    assert engine._mt.calls == ["go now"]
+
+
+def test_retracted_or_restarted_draft_never_retries_old_text(tmp_path):
+    d = Direction.INBOUND
+    for restart in (False, True):
+        asr = _MockAsr("go now")
+        engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+        with engine._mt_lock:
+            engine._preview_once(d)
+        assert engine._preview_state[d].retry is not None
+        if restart:
+            engine._reset_session(d)
+        else:
+            engine._lane[d].waiting_for_mt.set()
+            engine._preview_state[d].at -= 1.0
+            engine._buffers[d].push(_pcm_ms(900))
+            asr._text = "go"
+            engine._preview_once(d)
+            assert len(asr.calls) == 2
+            engine._lane[d].waiting_for_mt.clear()
+        engine._preview_once(d)
+        assert not engine._mt.calls
+        assert engine._preview_state[d].retry is None
+
+
+def test_long_game_turn_checks_whole_sentence_before_merging_next_preview(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    asr = _MockAsr("We need to regroup. Hold the bridge.")
+    asr.model_id = SENSEVOICE
+    engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+    job = _Job(d, _pcm_ms(6000), "en", "zh", False)
+    engine._buffer_recognized_text(job, "We need to")
+    engine._buffer_recognized_text(job, "regroup hold the")
+    engine._flush_stable_text()
+    assert engine._mt.calls == ["We need to regroup.", "Hold the bridge."]
+    assert engine.inference.profile(d)["confirmed_boundaries"] == 1
+    assert d not in engine._pending_text
+    assert engine._buffers[d].snapshot() == _pcm_ms(1200)
+    asr._text = "Next callout"
+    engine._preview_once(d)
+    assert engine._callbacks.on_source_text.call_args.args[1] == "Next callout"
+    assert len(asr.calls) == 2
+
+
+def test_long_game_recheck_keeps_incomplete_text_and_does_not_spin(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    for result in ("We must protect the person who.", "Oops.", "", "We must protect the person"):
+        d = Direction.INBOUND
+        asr = _MockAsr(result)
+        asr.model_id = SENSEVOICE
+        engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+        job = _Job(d, _pcm_ms(6000), "en", "zh", False)
+        engine._buffer_recognized_text(job, "We must protect")
+        engine._buffer_recognized_text(job, "the person who")
+        for _ in range(4):
+            engine._flush_stable_text()
+        assert len(asr.calls) == 1
+        assert engine.inference.profile(d)["boundary_checks"] == 1
+        assert engine.inference.profile(d)["confirmed_boundaries"] == 0
+        assert not engine._mt.calls
+        assert engine._pending_text[d].text == "We must protect the person who"
+        engine._flush_stable_text(force=True)
+        assert len(asr.calls) == 1
+        assert len(engine._mt.calls) == 1
+
+
+def test_boundary_check_yields_to_jobs_and_skips_other_models_and_hard_cuts(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    asr = _MockAsr("We need to regroup now.")
+    engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+    job = _Job(d, _pcm_ms(6000), "en", "zh", False)
+    engine._buffer_recognized_text(job, "We need to")
+    engine._buffer_recognized_text(job, "regroup with")
+    pending = engine._pending_text[d]
+    engine._flush_stable_text()
+    asr.model_id = SENSEVOICE
+    pending.mid_speech = True
+    engine._flush_stable_text()
+    pending.mid_speech = False
+    pending.source_lang = "zh"
+    engine._flush_stable_text()
+    pending.source_lang = "en"
+    engine._enqueue(Direction.OUTBOUND, _pcm_ms(500))
+    engine._flush_stable_text()
+    assert not asr.calls and not engine._mt.calls
+    assert engine.inference.profile(d)["boundary_checks"] == 0
+
+
+def test_boundary_check_cannot_publish_after_session_reset(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    asr = _MockAsr()
+    asr.model_id = SENSEVOICE
+    engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+    job = _Job(d, _pcm_ms(6000), "en", "zh", False)
+    engine._buffer_recognized_text(job, "We need to")
+    engine._buffer_recognized_text(job, "regroup with")
+    engine._callbacks.on_source_text.reset_mock()
+
+    def recognize(pcm, *, language):
+        engine._reset_session(d)
+        return "We need to regroup with friends."
+
+    asr.recognize = recognize
+    engine._flush_stable_text()
+    assert not engine._lane[d].busy.is_set()
+    assert d not in engine._pending_text and not engine._mt.calls
+    engine._callbacks.on_source_text.assert_not_called()
+
+
+def test_new_audio_invalidates_rejected_boundary_pass(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    asr = _MockAsr("We need to regroup with.")
+    asr.model_id = SENSEVOICE
+    engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+    job = _Job(d, _pcm_ms(6000), "en", "zh", False)
+    engine._buffer_recognized_text(job, "We need to")
+    engine._buffer_recognized_text(job, "regroup with")
+    engine._flush_stable_text()
+    assert not engine._mt.calls and len(asr.calls) == 1
+    engine._buffer_recognized_text(job, "friends at the bridge")
+    asr._text = "We need to regroup with friends at the bridge."
+    engine._flush_stable_text(force=True)
+    assert len(asr.calls) == 2
+    assert engine._mt.calls == [asr._text]
+
+
+def test_preview_events_separate_final_priority_from_chunk_replacement(tmp_path):
+    d = Direction.INBOUND
+    engine = _preview_engine(tmp_path, _MockAsr("draft"), economy_mt_backend="hymt")
+    engine._lane[d].waiting_for_mt.set()
+    engine._preview_once(d)
+    engine.finish_utterance(d)
+    engine._lane[d].waiting_for_mt.clear()
+    engine._preview_once(d)
+    events = engine.inference.profile(d)["preview_events"]
+    assert events["final_priority"] == events["retry_replaced"] == 1
+    assert not events["lock_busy"] and not engine._mt.calls
+    assert not any(engine.inference.profile(Direction.OUTBOUND)["preview_events"].values())
+
+
+def test_preview_result_lost_during_mt_is_not_a_retry_success(tmp_path):
+    d = Direction.INBOUND
+    engine = _preview_engine(tmp_path, _MockAsr("draft"), economy_mt_backend="hymt")
+    with engine._mt_lock:
+        engine._preview_once(d)
+
+    def translate(*args, **kwargs):
+        engine.finish_utterance(d)
+        return "late translation"
+
+    engine._mt.translate = translate
+    engine._preview_once(d)
+    events = engine.inference.profile(d)["preview_events"]
+    assert events["stale_result"] == 1 and not events["retry_shown"]
+    engine._callbacks.on_translated_text.assert_not_called()
+
+
+def test_hymt_first_draft_can_outlast_slow_final_but_never_competes(tmp_path):
+    d = Direction.INBOUND
+    asr = _MockAsr("go now")
+    engine = _preview_engine(
+        tmp_path, asr, economy_mt_backend="hymt", economy_hymt_model="hy-mt3-1.8b"
+    )
+    engine._untranslated_retry_s = 3.0
+    for _ in range(3):
+        engine.inference.translation(d, 2000)
+    engine._lane[d].waiting_for_mt.set()
+    engine._preview_once(d)
+    engine._preview_state[d].at -= 2.0
+    engine._buffers[d].push(_pcm_ms(1200))
+    engine._preview_once(d)
+    assert not engine._mt.calls
+    engine._lane[d].waiting_for_mt.clear()
+    engine._preview_once(d)
+    engine._preview_once(d)
+    assert engine._mt.calls == ["go now"] and len(asr.calls) == 1
+    assert engine.inference.profile(d)["preview_events"]["retry_shown"] == 1
+
+
+def test_replay_retry_budget_expires_and_only_applies_before_first_translation(tmp_path):
+    d = Direction.INBOUND
+    for model, age, already_translated, extended in (
+        ("hy-mt3-1.8b", 3.1, False, True),
+        ("hy-mt3-1.8b", 2, True, True),
+        ("hy-mt3-1.8b", 2, False, False),
+        ("hy-mt3-7b", 0, False, False),
+    ):
+        engine = _preview_engine(
+            tmp_path, _MockAsr("draft"), economy_mt_backend="hymt", economy_hymt_model=model
+        )
+        if extended:
+            engine._untranslated_retry_s = 3.0
+        with engine._mt_lock:
+            engine._preview_once(d)
+        state = engine._preview_state[d]
+        if already_translated:
+            state.retry[1].translation = state.at
+        state.at -= age
+        engine._preview_once(d)
+        assert state.retry is None and not engine._mt.calls
+
+
+def test_sensevoice_tail_recovery_only_appends_confirmed_words_on_first_game_chunk(tmp_path):
+    from src.engines.pipeline.engine import _Job
+    from src.engines.pipeline.sherpa_asr import SherpaOnnxAsr
+
+    d = Direction.INBOUND
+    asr = SherpaOnnxAsr(model_id=SENSEVOICE, auto_download=False)
+    asr.recognize = MagicMock(return_value="We should go to.")
+    asr.recheck_quiet_tail = MagicMock(return_value="We should go to cover.")
+    engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+    job = _Job(d, _pcm_ms(6000), "en", "zh", False)
+    engine._process_job(job)
+    assert engine._pending_text[d].text == "We should go to cover."
+    assert engine.inference.profile(d)["restored_tails"] == 1
+    engine._process_job(job)
+    asr.recheck_quiet_tail.assert_called_once_with(job.pcm)
+    engine._pending_text.clear()
+    for wrong in (
+        "We should not go to cover.",
+        "We should go to the.",
+        "We should go to cover",
+        None,
+    ):
+        asr.recheck_quiet_tail.return_value = wrong
+        assert engine._recover_game_tail(job, asr, "We should go to.") == "We should go to."
+    asr.recheck_quiet_tail.reset_mock()
+    job.mid_speech = True
+    engine._process_job(job)
+    asr.recheck_quiet_tail.assert_not_called()
+    assert engine.inference.profile(d)["restored_tails"] == 1
+
+
+def test_tail_recheck_cannot_publish_across_sessions(tmp_path):
+    from src.engines.pipeline.engine import _Job
+    from src.engines.pipeline.sherpa_asr import SherpaOnnxAsr
+
+    d = Direction.INBOUND
+    asr = SherpaOnnxAsr(model_id=SENSEVOICE, auto_download=False)
+    engine = _preview_engine(tmp_path, asr, economy_mt_backend="nllb")
+    asr.recognize = MagicMock(return_value="We should go to.")
+
+    def reset(pcm):
+        assert engine._lane[d].decode.locked()
+        engine._reset_session(d)
+        return "We should go to cover."
+
+    asr.recheck_quiet_tail = reset
+    engine._process_job(_Job(d, _pcm_ms(6000), "en", "zh", False))
+    assert d not in engine._pending_text and not engine._mt.calls
+    assert engine.inference.profile(d)["restored_tails"] == 0
+    engine._callbacks.on_source_text.assert_not_called()
+
+
+def test_disjoint_english_chunks_preserve_negation_and_separate_commands(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    for first, second, expected in [
+        ("Do not.", "Notice the signal.", "Do not notice the signal."),
+        ("There is no.", "North exit.", "There is no north exit."),
+        ("Go", "Good luck.", "Go Good luck."),
+        ("Stop!", "Stop moving.", "Stop! Stop moving."),
+        ("Turn around", "Turn", "Turn around Turn"),
+    ]:
+        asr = _MockAsr(first)
+        engine = _preview_engine(tmp_path, asr)
+        job = _Job(d, _pcm_ms(500), "en", "zh", False)
+        engine._process_job(job)
+        asr._text = second
+        engine._preview_once(d)
+        assert engine._callbacks.on_source_text.call_args.args[1] == expected
+        engine._process_job(job)
+        assert engine._pending_text[d].text == expected
+        assert engine._pending_text[d].pcm == job.pcm * 2
+        engine._mt.calls.clear()
+        asr._text = ""  # No replacement from a whole-utterance pass.
+        engine._flush_stable_text(force=True)
+        assert " ".join(engine._mt.calls) == expected
+
+
+def test_hard_cut_still_reconciles_reheard_english_prefix(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    asr = _MockAsr("Protect the north")
+    engine = _preview_engine(tmp_path, asr)
+    first = _Job(d, _pcm_ms(500), "en", "zh", False, mid_speech=True)
+    engine._process_job(first)
+    asr._text = "north gate."
+    engine._preview_once(d)
+    assert engine._callbacks.on_source_text.call_args.args[1] == "Protect the north gate."
+    second = _Job(d, _pcm_ms(200), "en", "zh", False)
+    engine._process_job(second)
+    assert asr.calls[-1][0] == first.pcm + second.pcm
+    assert engine._pending_text[d].text == "Protect the north gate."
+
+
+def test_cumulative_captions_and_cjk_keep_existing_chunk_merger(tmp_path):
+    from src.engines.pipeline.engine import LiveCaptionsAsr, _Job
+
+    d = Direction.INBOUND
+    live = MagicMock(spec=LiveCaptionsAsr)
+    engine = _preview_engine(tmp_path, live)
+    job = _Job(d, _pcm_ms(500), "en", "zh", False)
+    engine._buffer_recognized_text(job, "Go")
+    engine._buffer_recognized_text(job, "Go left.")
+    assert engine._pending_text[d].text == "Go left."
+
+    engine = _preview_engine(tmp_path, _MockAsr())
+    job = _Job(d, _pcm_ms(500), "zh", "en", False)
+    engine._buffer_recognized_text(job, "我们去北门")
+    engine._buffer_recognized_text(job, "北门集合。")
+    assert engine._pending_text[d].text == "我们去北门集合。"
+
+
+def test_empty_decode_cancels_split_preview_once_but_not_a_retry(tmp_path):
+    d = Direction.INBOUND
+    asr = _MockAsr("Go!")
+    engine = _preview_engine(tmp_path, asr)
+    engine._preview_once(d)
+    engine._poll_buffer(d, engine._buffers[d], end_turn=True)
+    job = engine._lane[d].jobs.get_nowait()
+    source = engine._callbacks.on_source_text
+    source.reset_mock()
+    asr._text = "  "
+    asr.warming_up = True
+    engine._process_job(job)
+    source.assert_not_called()
+    asr.warming_up = False
+    engine._retry_deferred_asr_jobs()
+    source.assert_called_once_with(d, "", True)
+    engine._withdraw_empty_preview(job)
+    source.assert_called_once_with(d, "", True)
+
+
+def test_empty_job_cannot_cancel_a_newer_preview_in_same_generation(tmp_path):
+    d = Direction.INBOUND
+    asr = _MockAsr("First")
+    engine = _preview_engine(tmp_path, asr)
+    engine._preview_once(d)
+    engine._poll_buffer(d, engine._buffers[d], end_turn=True)
+    job = engine._lane[d].jobs.get_nowait()
+    # Same words, same generation, different audio. Comparing text is unsafe.
+    engine._buffers[d].push(_pcm_ms(1200))
+    engine._preview_once(d)
+    source = engine._callbacks.on_source_text
+    assert source.call_count == 2
+    source.reset_mock()
+    asr._text = ""
+    engine._process_job(job)
+    source.assert_not_called()
+
+
+def test_no_retraction_for_pending_sentence_or_superseded_generation(tmp_path):
+    from src.engines.pipeline.engine import _Job
+
+    d = Direction.INBOUND
+    for scenario in ("pending", "commit", "stopped", "stale", "valid"):
+        asr = _MockAsr("Go!")
+        engine = _preview_engine(tmp_path, asr)
+        engine._preview_once(d)
+        engine._poll_buffer(d, engine._buffers[d], end_turn=True)
+        job = engine._lane[d].jobs.get_nowait()
+        if scenario == "pending":
+            engine._buffer_recognized_text(_Job(d, _pcm_ms(400), "en", "zh", False), "We need")
+        elif scenario == "commit":
+            engine._preview_gen[d] += 1
+        elif scenario == "stopped":
+            engine._active.clear()
+        elif scenario == "stale":
+            job.session += 1
+        asr._text = "Go!" if scenario == "valid" else ""
+        source = engine._callbacks.on_source_text
+        source.reset_mock()
+        engine._process_job(job)
+        assert not any(call.args == (d, "", True) for call in source.call_args_list), scenario
+        if scenario == "pending":
+            assert engine._pending_text[d].text == "We need"
+        elif scenario == "valid":
+            assert engine._mt.calls[-1] == "Go!"
+
+
+def test_first_translation_tracks_review_queue_dispatch_and_skips_stale_draft(tmp_path):
+    from unittest.mock import patch
+
+    from src.core.latency import CaptionTrace, FirstTranslation, WriteMetrics
+    from src.engines.pipeline.engine import _PendingText
+
+    d = Direction.INBOUND
+    metrics = WriteMetrics()
+    engine = _preview_engine(tmp_path, _MockAsr("wait"))
+    engine._callbacks.write_metrics = metrics
+    engine._callbacks.on_caption = MagicMock()
+    trace = CaptionTrace(10, 11)
+    pending = _PendingText("wait", "en", "zh", False, 11, 11, b"", 1, caption=trace)
+    with (
+        patch("src.engines.pipeline.engine.time", wraps=time) as clock,
+        patch.object(engine, "_mt_worker", MagicMock()),
+        patch.object(engine, "_whole_recognition") as review,
+    ):
+        clock.monotonic.return_value = 12
+
+        def recheck(*_):
+            clock.monotonic.return_value = 12.25
+            return None
+
+        def publish(*_):
+            clock.monotonic.return_value = 13.125
+
+        def translate(*_, **__):
+            clock.monotonic.return_value = 13.625
+            return "等待"
+
+        review.side_effect = recheck
+        engine._callbacks.on_caption.side_effect = publish
+        engine._mt.translate = translate
+        gen = engine._preview_gen[d]
+        engine._commit(d, pending)
+        assert not engine._emit_preview(
+            d, gen, engine._chunk_seq[d], 0, "wait", translated="等", caption=trace, mt_started=11.5
+        )
+        assert trace.first_mt_started is None
+        clock.monotonic.return_value = 13
+        engine._run_translation(engine._mt_jobs.get_nowait())
+        (sample,) = metrics.captions(d)
+        assert not sample.had_translation_preview and sample.translation_ms == 3625
+        assert sample.breakdown == FirstTranslation(1000, 250, 750, 125, 500)
+
+
+def test_serial_first_translation_has_no_fifo_wait(tmp_path):
+    from src.core.latency import WriteMetrics
+
+    d = Direction.INBOUND
+    engine = _preview_engine(tmp_path, _MockAsr("go now"))
+    engine._callbacks.write_metrics = metrics = WriteMetrics()
+    engine._poll_buffer(d, engine._buffers[d], end_turn=True)
+    engine._process_job(engine._lane[d].jobs.get_nowait())
+    (sample,) = metrics.captions(d)
+    assert not sample.had_translation_preview
+    assert sample.breakdown is not None and sample.breakdown.queue_ms == 0
+
+
+def test_every_tts_clause_keeps_session_even_without_a_latency_sample(tmp_path, monkeypatch):
+    from src.core.pipeline import TranslationPipeline
+    from src.engines.pipeline.engine import _PendingText
+
+    config = AppConfigModel(
+        log_dir=str(tmp_path), translation_mode="economy", economy_asr_backend="local"
+    )
+    pipeline = TranslationPipeline(config)
+    player = pipeline._player = MagicMock(queued_seconds=0.0)
+    pipeline._play_inbound_voice = pipeline._play_outbound_voice = True
+    # Defer delivery after the TTS worker has already checked cancellation.
+    deliver = pipeline._on_engine_audio
+    delayed = MagicMock()
+    monkeypatch.setattr(pipeline, "_on_engine_audio", delayed)
+    engine = EconomyPipelineEngine(
+        config=config,
+        callbacks=pipeline._engine_callbacks(),
+        asr=_MockAsr(),
+        mt=_MockMt("尽管她有能力挣脱绳子，她却连试都不试，因为她从小就被拴着。"),
+        tts=_MockTts(),
+    )
+    try:
+        for direction in Direction:
+            for last_pcm in (1.0, None):
+                delayed.reset_mock()
+                player.play.reset_mock()
+                session = pipeline.write_metrics.session(direction)
+                pending = _PendingText(
+                    "Hello!", "en", "zh", True, 1, 1, b"", 1, last_pcm=last_pcm, session=session
+                )
+                engine._translate_sentences(direction, pending)
+                _wait_until(lambda: not engine._tts_queue.unfinished_tasks)
+                assert not engine._tts_queue.unfinished_tasks
+                calls = delayed.call_args_list
+                assert len(calls) == 3
+                for c in calls:
+                    deliver(*c.args, **c.kwargs)
+                assert player.play.call_count == 3
+                # Continuations must not generate extra first-write latency samples.
+                assert sum("on_first_write" in c.kwargs for c in player.play.call_args_list) == int(
+                    last_pcm is not None
+                )
+                player.play.reset_mock()
+                pipeline.write_metrics.reset(direction)
+                for c in calls:
+                    deliver(*c.args, **c.kwargs)
+                player.play.assert_not_called()
+    finally:
+        engine.close()
+
+
+def test_reset_during_clause_submission_does_not_relabel_the_tail(tmp_path, monkeypatch):
+    from src.core.latency import WriteMetrics
+    from src.engines.pipeline.engine import _PendingText
+
+    callbacks = _callbacks()
+    metrics = callbacks.write_metrics = WriteMetrics()
+    tts = _MockTts()
+    engine = EconomyPipelineEngine(
+        config=AppConfigModel(
+            log_dir=str(tmp_path), translation_mode="economy", economy_asr_backend="local"
+        ),
+        callbacks=callbacks,
+        asr=_MockAsr(),
+        mt=_MockMt("尽管她有能力挣脱绳子，她却连试都不试，因为她从小就被拴着。"),
+        tts=tts,
+    )
+    enqueue = engine._enqueue_tts
+    direction = Direction.INBOUND
+
+    def reset_on_first_clause(*args, **kwargs):
+        if metrics.session(direction) == 0:
+            metrics.reset(direction)
+            engine.cancel_pending_audio(direction)
+        enqueue(*args, **kwargs)
+
+    try:
+        monkeypatch.setattr(engine, "_enqueue_tts", reset_on_first_clause)
+        pending = _PendingText("Hello!", "en", "zh", True, 1, 1, b"", 1, session=0)
+        engine._translate_sentences(direction, pending)
+        _wait_until(lambda: not engine._tts_queue.unfinished_tasks)
+        assert not engine._tts_queue.unfinished_tasks
+        assert metrics.session(direction) == 1
+        assert not tts.calls
+        callbacks.on_audio.assert_not_called()
+    finally:
+        engine.close()
+
+
+def test_session_reset_drops_inflight_and_waiting_clauses_only_for_that_direction(tmp_path):
+    from src.core.latency import WriteMetrics
+
+    callbacks = _callbacks()
+    metrics = callbacks.write_metrics = WriteMetrics()
+    callbacks.on_session_audio = MagicMock()
+    tts = _BlockingTts()
+    engine = EconomyPipelineEngine(
+        config=AppConfigModel(log_dir=str(tmp_path), translation_mode="economy"),
+        callbacks=callbacks,
+        asr=_MockAsr(),
+        mt=_MockMt(),
+        tts=tts,
+    )
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    try:
+        engine._enqueue_tts(game, "first", "zh", session=0)
+        assert tts.entered.wait(timeout=1)
+        engine._enqueue_tts(mic, "other", "en", session=0)
+        engine._enqueue_tts(game, "tail", "zh", session=0)
+        metrics.reset(game)  # No explicit cancel or worker restart.
+        engine._enqueue_tts(game, "new", "zh", session=1)
+        tts.release.set()
+        _wait_until(lambda: not engine._tts_queue.unfinished_tasks)
+        assert not engine._tts_queue.unfinished_tasks
+        assert tts.calls == ["first", "other", "new"]
+        assert [c.args for c in callbacks.on_session_audio.call_args_list] == [
+            (mic, tts._pcm, 0),
+            (game, tts._pcm, 1),
+        ]
+        callbacks.on_audio.assert_not_called()
+    finally:
+        tts.release.set()
+        engine.close()

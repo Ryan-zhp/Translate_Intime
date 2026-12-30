@@ -41,6 +41,7 @@ def panel(qtbot, monkeypatch, tmp_path):
     )
     win = mw.MainWindow()
     qtbot.addWidget(win)
+    qtbot.waitUntil(lambda: not win._scanning_devices)
     win.show()
     yield win
     win.close()
@@ -162,6 +163,7 @@ def test_diagnostics_is_temporary_and_can_cancel_worker(panel, monkeypatch, qtbo
         release.set()
     qtbot.waitUntil(panel._pending_setup.done)
     panel._on_refresh_devices()
+    qtbot.waitUntil(lambda: not panel._scanning_devices)
     rescan.assert_called_once()
     assert config_manager.is_first_launch() and panel._pipeline is None
 

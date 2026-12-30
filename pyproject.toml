@@ -27,7 +27,9 @@ dependencies = [
     "comtypes>=1.4.0; platform_system == 'Windows'",
     "pycaw>=20240210; platform_system == 'Windows'",
     "dashscope>=1.20",
-    "sherpa-onnx>=1.10",
+    # Keep the native runtime explicit: the universal lock can omit the wheel dependency.
+    "sherpa-onnx==1.13.4",
+    "sherpa-onnx-core==1.13.4",
     "faster-whisper>=1.0",
     "uiautomation>=2.0; platform_system == 'Windows'",
     "ctranslate2>=4.0",
@@ -39,7 +41,7 @@ dependencies = [
     "kokoro-onnx>=0.6.1",
     "misaki[zh]>=0.9.4",
     "psutil>=5.9",
-    "pynvml>=11.0",
+    "nvidia-ml-py>=12.0",
 ]
 
 [dependency-groups]

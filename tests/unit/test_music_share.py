@@ -4,6 +4,7 @@ import os
 import threading
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -77,12 +78,11 @@ def test_default_output_format_is_queried(monkeypatch) -> None:  # noqa: ANN001
     class DefaultDevice:
         device = (1, 7)
 
-    monkeypatch.setattr(music_share.sd, "default", DefaultDevice())
-    monkeypatch.setattr(
-        music_share.sd,
-        "query_devices",
-        lambda device_id: {"default_samplerate": 48000, "max_output_channels": 2},
+    sd = SimpleNamespace(
+        default=DefaultDevice(),
+        query_devices=lambda device_id: {"default_samplerate": 48000, "max_output_channels": 2},
     )
+    monkeypatch.setattr(music_share, "sounddevice", lambda: sd)
     player = MusicSharePlayer()
 
     player.set_device(None)
@@ -145,7 +145,9 @@ def test_music_output_does_not_persistently_change_translation_sink(
             self.active = False
 
     monkeypatch.setenv("PULSE_SINK", "translation_sink")
-    monkeypatch.setattr(music_share.sd, "OutputStream", FakeOutputStream)
+    monkeypatch.setattr(
+        music_share, "sounddevice", lambda: SimpleNamespace(OutputStream=FakeOutputStream)
+    )
     player = MusicSharePlayer()
     player._data = np.array([[0.1, -0.1], [0.2, -0.2]], dtype=np.float32)
     player._sr = 48000
@@ -195,7 +197,9 @@ def test_prepared_track_is_reused_without_resampling(monkeypatch) -> None:  # no
         def close(self) -> None:
             self.active = False
 
-    monkeypatch.setattr(music_share.sd, "OutputStream", FakeOutputStream)
+    monkeypatch.setattr(
+        music_share, "sounddevice", lambda: SimpleNamespace(OutputStream=FakeOutputStream)
+    )
 
     player.play()
 

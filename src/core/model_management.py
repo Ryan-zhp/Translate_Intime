@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from threading import Event
 
@@ -11,6 +12,7 @@ from src.engines.pipeline.model_sources import ModelSource, asr_source, hymt_sou
 from src.models.config import AppConfigModel
 from src.models.enums import Direction
 from src.utils import offline
+from src.utils.file_integrity import matches_sha256
 from src.utils.http_download import cancellable_download, check_cancelled
 from src.utils.model_fetch import ReleaseManifest, model_write
 from src.utils.resource_paths import model_resource_root
@@ -100,9 +102,74 @@ def remove_model(source: ModelSource) -> int:
         return removed
 
 
+def _required_download_bytes(sources: tuple[ModelSource, ...]) -> tuple[Path, int]:
+    """Estimate additional peak bytes, accounting for verified files and resumable parts."""
+    roots: dict[Path, int] = {}
+    for source in sources:
+        manifest = source.manifest
+        if manifest is None:
+            raise ValueError("没有文件清单")
+        required = 0
+        for item in manifest.files:
+            path = source.path / item.path
+            if (
+                path.is_file()
+                and path.stat().st_size == item.size
+                and matches_sha256(path, item.sha256, cache=False)
+            ):
+                continue
+            part = source.path / f"{item.path}.part"
+            partial = part.stat().st_size if part.is_file() else 0
+            required += item.size if partial > item.size else item.size - partial
+        if isinstance(manifest, ReleaseManifest) and required:
+            archive = source.path / "release.tar.bz2"
+            archive_ready = (
+                archive.is_file()
+                and archive.stat().st_size == manifest.archive.size
+                and matches_sha256(archive, manifest.archive.sha256, cache=False)
+            )
+            if not archive_ready:
+                archive_part = archive.with_name(archive.name + ".part")
+                partial_size = archive_part.stat().st_size if archive_part.is_file() else 0
+                required += (
+                    manifest.archive.size
+                    if partial_size > manifest.archive.size
+                    else manifest.archive.size - partial_size
+                )
+            # Extraction occurs in a staging directory before atomic publication.
+            required += sum(item.size for item in manifest.files)
+        roots[source.path] = roots.get(source.path, 0) + required
+    if not roots:
+        return Path.cwd(), 0
+    # Model roots may share a filesystem; check each mount with its aggregate requirement.
+    root = next(iter(roots))
+    required = sum(roots.values())
+    return root, required
+
+
+def _check_disk_space(sources: tuple[ModelSource, ...]) -> None:
+    root, required = _required_download_bytes(sources)
+    if not required:
+        return
+    probe = root
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    available = shutil.disk_usage(probe).free
+    reserve = 256 * 1024 * 1024
+    if available < required + reserve:
+        need_mib = (required + 1024**2 - 1) // 1024**2
+        free_mib = available // 1024**2
+        raise OSError(
+            f"磁盘空间不足：预计需要约 {need_mib} MiB，当前可用 {free_mib} MiB（另留 256 MiB）"
+        )
+
+
 def download_models(sources: tuple[ModelSource, ...], cancel: Event) -> None:
     offline.require_online("模型下载")
     with cancellable_download(cancel):
+        for source in sources:
+            _managed_files(source)
+        _check_disk_space(sources)
         for source in sources:
             check_cancelled()
             _managed_files(source)

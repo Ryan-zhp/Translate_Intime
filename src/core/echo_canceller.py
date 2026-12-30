@@ -179,6 +179,20 @@ class EchoCanceller:
         self._ed_slow = self._ee_slow = 0.0
         self._converged = False
 
+    def end_mic_segment(self) -> None:
+        """Drop discontinuous audio on the capture thread, keeping the learned echo path."""
+        self._pending = np.zeros(0)
+        self._mic_head = None
+        self._hist_d = np.zeros(0)
+        self._hist_x = np.zeros(0)
+        self._far_blocks_since_estimate = 0
+        self._last_lag = None
+        # Overlap and spectral history describe the old playback interval, not
+        # the start of the next press. Do not reset the shared playback ring.
+        self._prev_ref.fill(0)
+        self._X.fill(0)
+        self._silent_ref_blocks = self._P + 1
+
     def process(self, pcm: bytes, end_time: float) -> AecResult:
         """Cancel echo in a PCM16 mono chunk captured up to ``end_time``."""
         d_all = np.frombuffer(pcm, dtype=np.int16).astype(np.float64) / 32768.0

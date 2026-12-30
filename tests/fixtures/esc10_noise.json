@@ -1,0 +1,117 @@
+{
+  "revision": "33c8ce9eb2cf0b1c2f8bcf322eb349b6be34dbb6",
+  "clips": [
+    {
+      "file": "1-17367-A-10.wav",
+      "category": "rain",
+      "source": "https://freesound.org/s/17367/",
+      "author": "cognito perceptu",
+      "license": "CC0",
+      "sha256": "d732acd2e0c7c40405968010f49f250740c86998fc416eff2ed5330fc8c89dea"
+    },
+    {
+      "file": "2-101676-A-10.wav",
+      "category": "rain",
+      "source": "https://freesound.org/s/101676/",
+      "author": "nialldoran",
+      "license": "CC0",
+      "sha256": "ef456a67e12d2e2c84513e9eb8bea769e343cd5e0bfe65a34dc96c526f260838"
+    },
+    {
+      "file": "1-28135-A-11.wav",
+      "category": "sea_waves",
+      "source": "https://freesound.org/s/28135/",
+      "author": "HerbertBoland",
+      "license": "CC-BY",
+      "sha256": "4d04b84d490c4d9ab28a52c4c96d1b14c2f8b132fc4be38166197ae814920742"
+    },
+    {
+      "file": "2-102852-A-11.wav",
+      "category": "sea_waves",
+      "source": "https://freesound.org/s/102852/",
+      "author": "dobroide",
+      "license": "CC-BY",
+      "sha256": "88e893f0db59886dd96f9b2c0f839eaad0364e9d2ec948eca3ef6af1a66e64b5"
+    },
+    {
+      "file": "1-100032-A-0.wav",
+      "category": "dog",
+      "source": "https://freesound.org/s/100032/",
+      "author": "nfrae",
+      "license": "CC0",
+      "sha256": "f40a849a2375c8c63312a73dd2dd6c74007301fcc21b4be2ece29a642831e3d8"
+    },
+    {
+      "file": "2-114280-A-0.wav",
+      "category": "dog",
+      "source": "https://freesound.org/s/114280/",
+      "author": "plingativator",
+      "license": "CC-BY",
+      "sha256": "23cd06e6c8b2e054d13ad6392d34d91588cd8572041d6f4c1c337048fd5deb69"
+    },
+    {
+      "file": "1-172649-A-40.wav",
+      "category": "helicopter",
+      "source": "https://freesound.org/s/172649/",
+      "author": "senorstudy",
+      "license": "CC0",
+      "sha256": "23ad50d792907e1caa894e6e31bb623938ae0417606b830b433da11ca2ecb2f4"
+    },
+    {
+      "file": "2-188822-A-40.wav",
+      "category": "helicopter",
+      "source": "https://freesound.org/s/188822/",
+      "author": "peridactyloptrix",
+      "license": "CC0",
+      "sha256": "b5a49dab9e1ba8bf7c694ae863d3f73747102cd73b74d3a2060fe66e9796d91d"
+    },
+    {
+      "file": "1-116765-A-41.wav",
+      "category": "chainsaw",
+      "source": "https://freesound.org/s/116765/",
+      "author": "UncleSigmund",
+      "license": "CC0",
+      "sha256": "1199ff6d4f5040bf20f06a441276bcd6448b1e1de4f098ce3e47d856ee97ce33"
+    },
+    {
+      "file": "2-50667-A-41.wav",
+      "category": "chainsaw",
+      "source": "https://freesound.org/s/50667/",
+      "author": "BoilingSand",
+      "license": "CC-BY",
+      "sha256": "b099e90db935a98b053d2a13db180ed783d35c89d600c07fa4f3aa8261cbf1ef"
+    },
+    {
+      "file": "1-21934-A-38.wav",
+      "category": "clock_tick",
+      "source": "https://freesound.org/s/21934/",
+      "author": "dobroide",
+      "license": "CC-BY",
+      "sha256": "8d26e40e0e382b0d2d7f6dafcb132cfe703ee3f7f32780e878fdb5a1aaffcc28"
+    },
+    {
+      "file": "2-119748-A-38.wav",
+      "category": "clock_tick",
+      "source": "https://freesound.org/s/119748/",
+      "author": "jesabat",
+      "license": "CC-BY",
+      "sha256": "7bb645903e539845643c4162d619f51b3648307fbe1966b19d15f01ceb8ecde5"
+    },
+    {
+      "file": "1-17150-A-12.wav",
+      "category": "crackling_fire",
+      "source": "https://freesound.org/s/17150/",
+      "author": "lgarrett",
+      "license": "CC-BY",
+      "sha256": "3d278bc2034dfb83881491a8eec97de6f1239f0a5b8a7c02be46b5aab0a51609"
+    },
+    {
+      "file": "2-18766-A-12.wav",
+      "category": "crackling_fire",
+      "source": "https://freesound.org/s/18766/",
+      "author": "reinsamba",
+      "license": "CC-BY",
+      "sha256": "10a98a61a73baee8028c19b9de330261f2dae87f57b2792457d81e46a544697a"
+    }
+  ]
+}

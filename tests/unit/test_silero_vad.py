@@ -75,3 +75,27 @@ def test_failed_download_leaves_no_partial_file(tmp_path: Path, monkeypatch, exi
     assert SileroVadEngine(model)._load() is False
     assert not model.exists()
     assert not model.with_name("silero_vad.onnx.part").exists()
+
+
+def test_new_stream_shares_session_but_not_recurrent_state() -> None:
+    from unittest.mock import Mock
+
+    import numpy as np
+
+    model = SileroVadEngine()
+    with pytest.raises(RuntimeError, match="not ready"):
+        model.new_stream()
+    model._input_names = {"input", "state", "sr"}
+    model._available = True
+    model._session = Mock()
+    model._session.run.side_effect = lambda _, inputs: (np.array([0.3]), inputs["state"] + 1)
+    x = np.zeros(512, dtype=np.float32)
+    model.prob(x)
+    other = model.new_stream()
+    assert other._session is model._session and other._state is None
+    other.prob(x)
+    other.prob(x)
+    np.testing.assert_array_equal(model._state, 1)
+    np.testing.assert_array_equal(other._state, 2)
+    other.reset()
+    np.testing.assert_array_equal(model._state, 1)

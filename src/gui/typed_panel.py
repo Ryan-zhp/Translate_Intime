@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import threading
 
 from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QUrl, pyqtSignal
@@ -51,6 +53,10 @@ class TypedTranslatePanel(QWidget):
         # Opening the audio device can block even if the user never uses typed TTS.
         self._player: QMediaPlayer | None = None
         self._closed = False
+        self._worker_stop = threading.Event()
+        self._task: asyncio.Task[None] | None = None
+        self._submitted_text = ""
+        self._worker_thread: threading.Thread | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -112,7 +118,7 @@ class TypedTranslatePanel(QWidget):
             combo.setCurrentIndex(index)
 
     def _on_run(self) -> None:
-        if self._busy:
+        if self._closed or self._busy:
             return
         text = self._input.toPlainText().strip()
         if not text:
@@ -125,18 +131,37 @@ class TypedTranslatePanel(QWidget):
         self._btn_run.setEnabled(False)
         self._status.setText("处理中…")
 
+        self._submitted_text = text
         bridge = self._bridge
+        stop = self._worker_stop
+
+        async def translate() -> None:
+            # Publish before checking stop so shutdown also covers thread startup.
+            self._task = asyncio.current_task()
+            try:
+                if stop.is_set():
+                    return
+                async with asyncio.timeout(45):
+                    translated, audio = await translate_and_synthesize(text, source=src, target=tgt)
+            finally:
+                self._task = None
+            if not stop.is_set():
+                bridge.succeeded.emit(translated, audio)
 
         def worker() -> None:
             try:
-                translated, audio = run_async(
-                    translate_and_synthesize(text, source=src, target=tgt)
-                )
-                bridge.succeeded.emit(translated, audio)
+                run_async(translate())
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
-                bridge.failed.emit(str(exc))
+                if not stop.is_set():
+                    with contextlib.suppress(RuntimeError):  # Qt bridge already destroyed
+                        bridge.failed.emit(
+                            "请求超时" if isinstance(exc, TimeoutError) else str(exc)
+                        )
 
-        threading.Thread(target=worker, daemon=True, name="typed-translate").start()
+        self._worker_thread = threading.Thread(target=worker, daemon=True, name="typed-translate")
+        self._worker_thread.start()
 
     def _on_ok(self, translated: str, audio: object) -> None:
         if self._closed:
@@ -146,8 +171,8 @@ class TypedTranslatePanel(QWidget):
         self._output.setPlainText(translated)
         self._status.setText("完成")
         self._btn_run.setEnabled(True)
-        original = self._input.toPlainText().strip()
-        self.translated.emit(original, translated or "")
+        self.translated.emit(self._submitted_text, translated or "")
+        self._submitted_text = ""
         if isinstance(audio, bytes) and audio:
             if self._player is None:
                 player = QMediaPlayer(self)
@@ -183,11 +208,23 @@ class TypedTranslatePanel(QWidget):
         self._btn_stop.setEnabled(False)
 
     def shutdown(self) -> None:
-        """Stop playback before the window closes."""
+        """Stop playback and prevent a late worker result from touching the window."""
+        if self._closed:
+            return
         self._closed = True
+        self._worker_stop.set()
+        task = self._task
+        if task is not None:
+            with contextlib.suppress(RuntimeError):  # Loop finished concurrently.
+                task.get_loop().call_soon_threadsafe(task.cancel)
+        self._submitted_text = ""
+        self._busy = False
         self._release_audio()
 
     def _on_fail(self, message: str) -> None:
+        if self._closed:
+            return
         self._busy = False
+        self._submitted_text = ""
         self._status.setText(f"失败：{message}")
         self._btn_run.setEnabled(True)

@@ -185,3 +185,46 @@ def test_mismatched_fixed_model_is_not_loaded_or_silently_switched(local, monkey
     )
     with pytest.raises(offline.OfflineError, match="不支持当前输入语言"):
         offline_resources.check_channel(cfg, Direction.INBOUND, False)
+
+
+@pytest.mark.parametrize("name", ["hy-mt2-1.8b", "hy-mt3-1.8b"])
+def test_offline_hymt_checks_selected_weights_and_never_falls_back(local, monkeypatch, name):
+    from src.engines.pipeline.llm_mt import CachedMt, HyMtLocal, hymt_model
+    from src.engines.pipeline.model_manifests import HYMT
+
+    cfg = local.model_copy(update={"economy_mt_backend": "hymt", "economy_hymt_model": name})
+    monkeypatch.setattr(offline_resources, "_asr_ready", lambda _: True)
+    forbidden = MagicMock(side_effect=AssertionError("unexpected fallback or network"))
+    monkeypatch.setattr(engine, "FallbackMt", forbidden)
+    monkeypatch.setattr(engine, "AutoMt", forbidden)
+    monkeypatch.setattr("src.utils.model_fetch.RepoManifest.fetch", forbidden)
+    mt = engine.build_economy_mt(cfg)
+    assert isinstance(mt, HyMtLocal) and not mt._auto_download
+    assert mt.model_path.name == hymt_model(name).filename
+    assert not mt._download()
+    with pytest.raises(offline.OfflineError, match="Hy-MT"):
+        offline_resources.check_channel(cfg, Direction.INBOUND, False)
+    expected = HYMT[hymt_model(name).repo_id]
+    monkeypatch.setattr(
+        "src.utils.model_fetch.RepoManifest.ready",
+        lambda self, path: self is expected and path == mt.model_path.parent,
+    )
+    monkeypatch.setattr(offline_resources, "find_spec", lambda _: None)
+    with pytest.raises(offline.OfflineError, match="llama-cpp-python"):
+        offline_resources.check_channel(cfg, Direction.INBOUND, False)
+    monkeypatch.setattr(offline_resources, "find_spec", lambda _: object())
+    offline_resources.check_channel(cfg, Direction.INBOUND, False)
+    instance = engine.EconomyPipelineEngine(config=cfg, callbacks=MagicMock(), mt=mt)
+    assert isinstance(instance._mt, CachedMt) and instance._mt.inner is mt
+    instance.close()
+    forbidden.assert_not_called()
+
+
+def test_offline_unknown_hymt_does_not_substitute_default(local):
+    cfg = local.model_copy(
+        update={"economy_mt_backend": "hymt", "economy_hymt_model": "not-a-model"}
+    )
+    with pytest.raises(offline.OfflineError, match="未知"):
+        offline_resources.check_settings(cfg)
+    with pytest.raises(offline.OfflineError, match="未知"):
+        engine.build_economy_mt(cfg)

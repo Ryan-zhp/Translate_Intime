@@ -1,0 +1,16 @@
+{"id":"en_left","lang":"en","text":"Mira, take the left exit, not the right one.","checks":["米拉|蜜拉|mira|弥拉","左","右","别|不要|不是|而非|不走|勿|不要去|不要选"]}
+{"id":"en_right","lang":"en","text":"Mira, take the right exit, not the left one.","checks":["米拉|蜜拉|mira|弥拉","左","右","别|不要|不是|而非|不走|勿|不要去|不要选"]}
+{"id":"en_timer","lang":"en","text":"The gate will close in fifteen seconds.","checks":["门","十五|15","秒","关|闭"]}
+{"id":"en_hold","lang":"en","text":"Don't fire until Echo arrives.","checks":["echo|回声|艾科|埃科|伊可","别|不要|不许|不能|勿|不可|再|才","射|开火|开枪"]}
+{"id":"zh_left","lang":"zh","text":"米拉，走左边的出口，别走右边。","checks":["mira|mila","left","right","not|don't|avoid|instead|rather"]}
+{"id":"zh_right","lang":"zh","text":"米拉，走右边的出口，别走左边。","checks":["mira|mila","left","right","not|don't|avoid|instead|rather"]}
+{"id":"zh_timer","lang":"zh","text":"大门将在十五秒后关闭。","checks":["gate|door","fifteen|15","second","close|shut"]}
+{"id":"zh_hold","lang":"zh","text":"等回声小队到达后再开火。","checks":["echo","arriv|get|here|reach","fire|shoot","wait|until|after|when|once"]}
+{"id":"ja_left","lang":"ja","text":"ミラ、右じゃなくて左の出口に向かって。","checks":["米拉|蜜拉|mira|弥拉","左","右","别|不要|不是|而非|不走|勿"]}
+{"id":"ja_right","lang":"ja","text":"ミラ、左じゃなくて右の出口に向かって。","checks":["米拉|蜜拉|mira|弥拉","左","右","别|不要|不是|而非|不走|勿"]}
+{"id":"ja_timer","lang":"ja","text":"あと十五秒でゲートが閉まります。","checks":["门","十五|15","秒","关|闭"]}
+{"id":"ja_hold","lang":"ja","text":"エコー隊が到着するまで撃たないで。","checks":["echo|回声|艾科|埃科|伊可","别|不要|不许|不能|勿|不可|再|才","射|开火|开枪"]}
+{"id":"ko_left","lang":"ko","text":"미라, 오른쪽 말고 왼쪽 출구로 가세요.","checks":["米拉|蜜拉|mira|弥拉","左","右","别|不要|不是|而非|不走|勿"]}
+{"id":"ko_right","lang":"ko","text":"미라, 왼쪽 말고 오른쪽 출구로 가세요.","checks":["米拉|蜜拉|mira|弥拉","左","右","别|不要|不是|而非|不走|勿"]}
+{"id":"ko_timer","lang":"ko","text":"15초 후에 문이 닫힙니다.","checks":["门","十五|15","秒","关|闭"]}
+{"id":"ko_hold","lang":"ko","text":"에코 부대가 도착할 때까지 쏘지 마세요.","checks":["echo|回声|艾科|埃科|伊可","别|不要|不许|不能|勿|不可|再|才","射|开火|开枪"]}

@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import QApplication
 
 from src.audio.session_ducker import tag_own_audio_streams
 
-# Must precede the GUI import: it pulls in sounddevice/PortAudio, which opens streams.
+# Set the process identity before any audio backend can open a stream.
 tag_own_audio_streams()
 
 from src.gui.main_window import MainWindow  # noqa: E402
@@ -32,6 +32,10 @@ def _install_qt_translations(app: QApplication) -> None:
 
 
 def main() -> int:
+    if sys.argv[1:] == ["--probe-portaudio"]:
+        import sounddevice  # noqa: F401
+
+        return 0
     from src.utils import offline
 
     if "--offline" in sys.argv:

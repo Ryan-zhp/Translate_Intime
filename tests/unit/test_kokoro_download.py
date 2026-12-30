@@ -77,7 +77,12 @@ def test_partial_download_continues_on_next_mirror(tmp_path, monkeypatch) -> Non
 
         yield SimpleNamespace(
             status_code=206 if start else 200,
-            headers={"content-length": str(len(payload) - start)},
+            headers={
+                "content-length": str(len(payload) - start),
+                "content-range": f"bytes {start}-{len(payload) - 1}/{len(payload)}"
+                if start
+                else "",
+            },
             raise_for_status=lambda: None,
             iter_bytes=lambda _n: body(),
         )
@@ -117,3 +122,45 @@ def test_unverified_file_is_kept_when_downloads_are_disabled(tmp_path, monkeypat
 
     assert tts._ensure_file(target, ["https://a/v"]) is False
     assert target.read_bytes() == b"user copy"
+
+
+def test_kokoro_load_uses_private_sessions_for_both_languages(tmp_path, monkeypatch):
+    import sys
+
+    sessions = []
+    models = []
+
+    class Session:
+        def __init__(self, path, *, providers):
+            assert Session.__init__ is original_init
+            sessions.append((path, providers))
+
+    original_init = Session.__init__
+
+    def from_session(session, voices, vocab_config=None):
+        assert isinstance(session, Session)
+        models.append((voices, vocab_config))
+        return SimpleNamespace(
+            voices={"af_bella": None}, tokenizer=SimpleNamespace(phonemize=lambda word: f"<{word}>")
+        )
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", SimpleNamespace(InferenceSession=Session))
+    monkeypatch.setitem(
+        sys.modules,
+        "kokoro_onnx",
+        SimpleNamespace(Kokoro=SimpleNamespace(from_session=from_session)),
+    )
+    tts = kokoro_tts.KokoroOnnxTts(cache_dir=tmp_path, device_preference="cpu", auto_download=False)
+    monkeypatch.setattr(tts, "_ensure_file", lambda *a, **kw: True)
+    assert tts._load() and tts._zh_ready
+    for key in ("A", "B", "Alpha", "Bravo", "E", "Q"):
+        phonemes, _ = tts._zh_g2p(f"去{key}点。")
+        assert f"<{key}>" in phonemes and "❓" not in phonemes
+    assert sessions == [
+        (str(tmp_path / f"kokoro-{version}.onnx"), ["CPUExecutionProvider"])
+        for version in ("v1.0", "v1.1-zh")
+    ]
+    assert models == [
+        (str(tmp_path / "voices-v1.0.bin"), None),
+        (str(tmp_path / "voices-v1.1-zh.bin"), str(tmp_path / "config-v1.1-zh.json")),
+    ]

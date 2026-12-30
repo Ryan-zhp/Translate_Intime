@@ -341,6 +341,9 @@ class AppConfigModel(BaseModel):
     vad_game_enabled: bool = True
     vad_backend: Literal["auto", "silero", "rms"] = "auto"
     vad_sensitivity: str = "medium"
+    # None preserves the shared policy in existing settings and quality presets.
+    vad_game_sensitivity: Literal["low", "medium", "high"] | None = None
+    vad_game_preroll_ms: int | None = Field(default=None, ge=0, le=2000)
     vad_open_ms: int = Field(default=80, ge=20, le=2000)
     vad_hangover_ms: int = Field(default=600, ge=20, le=5000)
     vad_barge_in_ms: int = Field(default=200, ge=40, le=2000)
@@ -352,6 +355,17 @@ class AppConfigModel(BaseModel):
     dota_coach_url: str = ""
     dota_coach_mode: str = "normal"
     dota_coach_arm_seconds: int = Field(default=12, ge=1, le=120)
+
+    def vad_policy(self, profile: str) -> tuple[str, int]:
+        """Return sensitivity and pre-roll, preserving explicit zero on either input."""
+        if profile == "game":
+            return (
+                self.vad_game_sensitivity or self.vad_sensitivity,
+                self.vad_preroll_ms
+                if self.vad_game_preroll_ms is None
+                else self.vad_game_preroll_ms,
+            )
+        return self.vad_sensitivity, self.vad_preroll_ms
 
     @model_validator(mode="before")
     @classmethod

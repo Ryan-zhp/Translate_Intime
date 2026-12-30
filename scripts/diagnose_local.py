@@ -24,7 +24,7 @@ from src.utils.logger import logger
 
 
 @contextmanager
-def loaded(model: str) -> Iterator[bench.Runner]:
+def loaded(model: str) -> Iterator[bench.Runner[str]]:
     runner = bench.backend(model)
     try:
         runner.start()
@@ -58,7 +58,7 @@ def gated(gate: SpeechGate, pcm: bytes, size: int) -> bytes:
     return bytes(sent)
 
 
-def compare(pairs: list[tuple[bench.Sample, str]], mt: bench.Runner) -> dict[str, object]:
+def compare(pairs: list[tuple[bench.Sample, str]], mt: bench.Runner[str]) -> dict[str, object]:
     cache: dict[tuple[str, str], str] = {}
 
     def translate(line: bench.Line, text: str) -> str:
@@ -111,7 +111,10 @@ def run(args: argparse.Namespace) -> dict[str, object]:
     if not matches_sha256(args.model, SILERO_VAD_SHA256, cache=False):
         raise ValueError("Silero 校验失败")
     rows = bench.samples(args.asr, args.audio, args.lang, args.corpus)
-    if any(not s.line.text.strip() or any(not c.strip() for c in s.line.checks) for s in rows):
+    if any(
+        not s.line.text.strip() or not s.line.checks or any(not c.strip() for c in s.line.checks)
+        for s in rows
+    ):
         raise ValueError("缺少参考原文或关键词")
     tracks = {
         d: [s for s in rows if s.line.lang == lang]

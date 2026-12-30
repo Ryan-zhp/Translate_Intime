@@ -60,9 +60,9 @@ def _windows_targets() -> list[ApplicationTarget]:
     return targets
 
 
-def _graph() -> list[dict[str, Any]]:
+def _graph(*, timeout: float = 2) -> list[dict[str, Any]]:
     try:
-        raw = subprocess.run(["pw-dump"], capture_output=True, timeout=2, check=True)
+        raw = subprocess.run(["pw-dump"], capture_output=True, timeout=timeout, check=True)
         data = json.loads(raw.stdout)
         if isinstance(data, list):
             return data

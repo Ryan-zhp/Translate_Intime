@@ -126,7 +126,9 @@ class NllbCt2Mt:
         )
         thread.start()
 
-    def translate(self, text: str, *, source_lang: str, target_lang: str) -> str | None:
+    def translate(
+        self, text: str, *, source_lang: str, target_lang: str, use_callouts: bool = True
+    ) -> str | None:
         text = (text or "").strip()
         if not text or not self._started:
             return None
@@ -140,7 +142,9 @@ class NllbCt2Mt:
             if not self._failed:
                 self.start_loading()
             return None
-        if callout := translate_callout(text, source_lang[:2].lower(), target_lang[:2].lower()):
+        if use_callouts and (
+            callout := translate_callout(text, source_lang[:2].lower(), target_lang[:2].lower())
+        ):
             return callout
         try:
             return self._translate_locked(text, src_code=src, tgt_code=tgt)

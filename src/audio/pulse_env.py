@@ -15,10 +15,12 @@ _SINK_ENV_VARS = ("PULSE_SINK", "PIPEWIRE_NODE")
 @contextmanager
 def temporary_pulse_sink(sink: str | None) -> Iterator[None]:
     """Route the next default-device stream to ``sink`` while it is being opened."""
-    if not sink:
-        yield
-        return
+    # Default opens also read the process environment. Wait for any named
+    # open to restore it before letting the driver choose its default.
     with _PULSE_ENV_LOCK:
+        if not sink:
+            yield
+            return
         previous = {name: os.environ.get(name) for name in _SINK_ENV_VARS}
         for name in _SINK_ENV_VARS:
             os.environ[name] = sink

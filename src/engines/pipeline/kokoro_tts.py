@@ -298,82 +298,73 @@ class KokoroOnnxTts:
             logger.warning("未安装 kokoro-onnx，请执行: pip install kokoro-onnx")
             return False
 
-        # kokoro-onnx 内部用 onnxruntime.InferenceSession 但不暴露 provider 参数,
-        # 通过临时 monkey-patch 注入 CUDA provider 支持.
+        import onnxruntime as ort
+
+        # Pass providers directly: the library supplies its own providers when
+        # constructing a session. Never patch other models' sessions process-wide.
         providers = self._resolve_providers()
-        ort_patched = False
-        if providers:
-            import onnxruntime as ort
+        en_model = self._cache_dir / "kokoro-v1.0.onnx"
+        en_voices = self._cache_dir / "voices-v1.0.bin"
+        zh_model = self._cache_dir / "kokoro-v1.1-zh.onnx"
+        zh_voices = self._cache_dir / "voices-v1.1-zh.bin"
+        zh_vocab = self._cache_dir / "config-v1.1-zh.json"
 
-            _orig_init = ort.InferenceSession.__init__
+        if not self._ensure_file(en_model, _en_model_urls()):
+            return False
+        if not self._ensure_file(en_voices, _en_voices_urls()):
+            return False
 
-            def _patched_init(self_s: Any, *args: Any, **kwargs: Any) -> None:
-                kwargs.setdefault("providers", providers)
-                _orig_init(self_s, *args, **kwargs)
-
-            ort.InferenceSession.__init__ = _patched_init
-            ort_patched = True
-            logger.info(f"Kokoro TTS providers={providers}")
+        # Best-effort Chinese assets (optional).
+        zh_ok = self._ensure_file(zh_model, _zh_model_urls(), required=False)
+        zh_ok = zh_ok and self._ensure_file(zh_voices, _zh_voices_urls(), required=False)
+        zh_ok = zh_ok and self._ensure_file(zh_vocab, _zh_vocab_urls(), required=False)
 
         try:
-            en_model = self._cache_dir / "kokoro-v1.0.onnx"
-            en_voices = self._cache_dir / "voices-v1.0.bin"
-            zh_model = self._cache_dir / "kokoro-v1.1-zh.onnx"
-            zh_voices = self._cache_dir / "voices-v1.1-zh.bin"
-            zh_vocab = self._cache_dir / "config-v1.1-zh.json"
+            kokoro_en = Kokoro.from_session(
+                ort.InferenceSession(str(en_model), providers=providers), str(en_voices)
+            )
+            en_voice_ids = self._list_voices(kokoro_en)
+        except Exception as exc:
+            logger.warning(f"Kokoro 英文模型加载失败: {exc}")
+            return False
 
-            if not self._ensure_file(en_model, _en_model_urls()):
-                return False
-            if not self._ensure_file(en_voices, _en_voices_urls()):
-                return False
-
-            # Best-effort Chinese assets (optional).
-            zh_ok = self._ensure_file(zh_model, _zh_model_urls(), required=False)
-            zh_ok = zh_ok and self._ensure_file(zh_voices, _zh_voices_urls(), required=False)
-            zh_ok = zh_ok and self._ensure_file(zh_vocab, _zh_vocab_urls(), required=False)
-
+        kokoro_zh = None
+        zh_voice_ids: set[str] = set()
+        zh_g2p = None
+        if zh_ok:
             try:
-                kokoro_en = Kokoro(str(en_model), str(en_voices))
-                en_voice_ids = self._list_voices(kokoro_en)
+                from misaki import zh as misaki_zh
+
+                # v1.1-zh was trained on misaki's zhuyin+tone set; espeak "cmn"
+                # phonemes make it drawl with a foreign accent.
+                # Without an English phonemizer, Misaki replaces both A and B in
+                # Chinese map callouts with the same out-of-vocabulary marker.
+                zh_g2p = misaki_zh.ZHG2P(version="1.1", en_callable=kokoro_en.tokenizer.phonemize)
+                kokoro_zh = Kokoro.from_session(
+                    ort.InferenceSession(str(zh_model), providers=providers),
+                    str(zh_voices),
+                    vocab_config=str(zh_vocab),
+                )
+                zh_voice_ids = self._list_voices(kokoro_zh)
+            except ImportError:
+                zh_g2p = None
+                logger.warning(
+                    "未安装 misaki[zh]，Kokoro 中文不可用，中文改用 MeloTTS；"
+                    "安装: pip install 'misaki[zh]'"
+                )
             except Exception as exc:
-                logger.warning(f"Kokoro 英文模型加载失败: {exc}")
-                return False
+                logger.warning(f"Kokoro 中文模型加载失败，中文改用 MeloTTS: {exc}")
+                kokoro_zh = None
+                zh_g2p = None
 
-            kokoro_zh = None
-            zh_voice_ids: set[str] = set()
-            zh_g2p = None
-            if zh_ok:
-                try:
-                    from misaki import zh as misaki_zh
-
-                    # v1.1-zh was trained on misaki's zhuyin+tone set; espeak "cmn"
-                    # phonemes make it drawl with a foreign accent.
-                    zh_g2p = misaki_zh.ZHG2P(version="1.1")
-                    kokoro_zh = Kokoro(str(zh_model), str(zh_voices), vocab_config=str(zh_vocab))
-                    zh_voice_ids = self._list_voices(kokoro_zh)
-                except ImportError:
-                    zh_g2p = None
-                    logger.warning(
-                        "未安装 misaki[zh]，Kokoro 中文不可用，中文改用 MeloTTS；"
-                        "安装: pip install 'misaki[zh]'"
-                    )
-                except Exception as exc:
-                    logger.warning(f"Kokoro 中文模型加载失败，中文改用 MeloTTS: {exc}")
-                    kokoro_zh = None
-                    zh_g2p = None
-
-            with self._lock:
-                self._kokoro_en = kokoro_en
-                self._kokoro_zh = kokoro_zh
-                self._zh_g2p = zh_g2p
-                self._en_voices = en_voice_ids
-                self._zh_voices = zh_voice_ids
-                self._zh_ready = kokoro_zh is not None
-            return True
-        finally:
-            # 恢复原始 InferenceSession, 避免 patch 泄漏到其他模块
-            if ort_patched:
-                ort.InferenceSession.__init__ = _orig_init
+        with self._lock:
+            self._kokoro_en = kokoro_en
+            self._kokoro_zh = kokoro_zh
+            self._zh_g2p = zh_g2p
+            self._en_voices = en_voice_ids
+            self._zh_voices = zh_voice_ids
+            self._zh_ready = kokoro_zh is not None
+        return True
 
     def _resolve_providers(self) -> list[str]:
         """根据 preference 返回 onnxruntime providers 列表."""

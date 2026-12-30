@@ -112,3 +112,21 @@ def test_client_errors_are_not_retried(tmp_path, monkeypatch) -> None:
     with pytest.raises(httpx.HTTPStatusError):
         fetch_resumable("https://x/m", tmp_path / "m.part")
     assert sleeps == []
+
+
+def test_resume_requires_matching_content_range_offset(tmp_path, monkeypatch) -> None:
+    dest = tmp_path / "m.part"
+    dest.write_bytes(b"abc")
+    _serve(
+        monkeypatch,
+        [
+            {
+                "status": 206,
+                "headers": {"content-length": "3", "content-range": "bytes 0-2/6"},
+                "body": b"xyz",
+            },
+            {"headers": {"content-length": "6"}, "body": b"abcdef"},
+        ],
+    )
+    fetch_resumable("https://x/m", dest, attempts=2)
+    assert dest.read_bytes() == b"abcdef"

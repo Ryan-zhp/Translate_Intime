@@ -14,19 +14,12 @@ from typing import Any
 from pydantic import ValidationError
 
 from src.core.exceptions import ConfigValidationError
+from src.core.settings import secret_fields
 from src.models.config import AppConfigModel
 from src.utils.logger import logger
 
 _SERVICE_NAME = "translator_intime"
-_SECRET_FIELDS = {
-    "volc_api_key": "volc_api_key",
-    "volc_access_token": "volc_access_token",
-    "volc_iam_ak": "volc_iam_ak",
-    "volc_iam_sk": "volc_iam_sk",
-    "economy_dashscope_api_key": "economy_dashscope_api_key",
-    "economy_llm_api_key": "economy_llm_api_key",
-    "economy_openai_tts_api_key": "economy_openai_tts_api_key",
-}
+_SECRET_FIELDS = {name: name for name in secret_fields()}
 SECRET_FIELDS: tuple[str, ...] = tuple(_SECRET_FIELDS)
 _LEGACY_DOTA_COACH_HOTKEY = "<ctrl>+<alt>+c"
 _DOTA_COACH_HOTKEY = "<ctrl>+<alt>+k"

@@ -152,12 +152,13 @@ def test_management_inference_bounded_and_directional():
     assert not metrics.summary()
     for _ in range(3):
         metrics.recognition(d, 120, 100)
-    assert "RTF 1.20" in metrics.summary() and "轻量" in metrics.summary()
+    assert "RTF 1.20" in metrics.summary() and "慢于实时" in metrics.summary()
+    assert "轻量" not in metrics.summary()
     for _ in range(30):
         metrics.recognition(d, 20, 100)
         metrics.translation(d, 50)
     assert "30 段，RTF 0.20" in metrics.summary() and "50 ms" in metrics.summary()
-    assert "麦克风" not in metrics.summary() and "轻量" not in metrics.summary()
+    assert "麦克风" not in metrics.summary() and "慢于实时" not in metrics.summary()
 
 
 def test_management_preload_reuses_backends_without_capture_or_tts(tiny, monkeypatch, tmp_path):
@@ -240,3 +241,77 @@ def test_management_repair_rechecks_same_size_file_despite_stale_sidecar(tiny, m
     monkeypatch.setattr("src.utils.model_fetch.fetch_resumable", fetch)
     download_models((tiny,), threading.Event())
     assert path.read_bytes() == b"abcdef"
+
+
+def test_closed_engine_cannot_preload_again(tmp_path):
+    cfg = AppConfigModel(
+        log_dir=str(tmp_path),
+        translation_mode="economy",
+        economy_asr_backend="local",
+        economy_mt_backend="nllb",
+    )
+    asr, mt = Mock(configured=True), Mock(configured=True)
+    engine = EconomyPipelineEngine(config=cfg, callbacks=Mock(write_metrics=None), asr=asr, mt=mt)
+    engine.close()
+    with pytest.raises(ValueError):
+        engine.preload_local((Direction.INBOUND,))
+    asr.start.assert_not_called()
+    mt.start.assert_not_called()
+
+
+@pytest.mark.parametrize("failed", ["asr", "mt", "tts"])
+def test_partial_backend_start_is_released_and_retryable(tmp_path, failed):
+    cfg = AppConfigModel(
+        log_dir=str(tmp_path),
+        translation_mode="economy",
+        economy_asr_backend="local",
+        economy_mt_backend="nllb",
+    )
+    backends = {name: Mock(configured=True, warming_up=False) for name in ("asr", "mt", "tts")}
+    bad = backends[failed]
+    bad.start.side_effect = [RuntimeError("partial load"), None]
+    engine = EconomyPipelineEngine(config=cfg, callbacks=Mock(write_metrics=None), **backends)
+    try:
+        with pytest.raises(RuntimeError, match="partial load"):
+            if failed == "tts":
+                engine.start_direction(Direction.INBOUND, play_voice=True)
+            else:
+                engine.preload_local((Direction.INBOUND,))
+        assert not engine.active_directions
+        bad.stop.assert_called_once()
+        assert engine.start_direction(Direction.INBOUND, play_voice=True)
+        assert bad.start.call_count == 2
+    finally:
+        engine.close()
+    assert bad.stop.call_count == 2
+
+
+def test_management_checks_peak_disk_space_before_any_network(tiny, monkeypatch):
+    from collections import namedtuple
+
+    from src.core import model_management
+
+    usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr(model_management.shutil, "disk_usage", lambda _path: usage(10, 9, 128))
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: pytest.fail("network"))
+    with pytest.raises(OSError, match="磁盘空间不足"):
+        download_models((tiny,), threading.Event())
+    assert not list(tiny.path.iterdir())
+
+
+def test_management_space_estimate_accounts_for_resumable_partial(tiny):
+    from src.core.model_management import _required_download_bytes
+
+    part = tiny.path / "a.bin.part"
+    part.write_bytes(b"abc")
+    root, required = _required_download_bytes((tiny,))
+    assert root == tiny.path and required == 3
+
+
+def test_management_oversized_partial_is_estimated_as_full_restart(tiny):
+    from src.core.model_management import _required_download_bytes
+
+    part = tiny.path / "a.bin.part"
+    part.write_bytes(b"abcdefg")
+    _root, required = _required_download_bytes((tiny,))
+    assert required == 6

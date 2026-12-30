@@ -56,6 +56,10 @@ class StreamResampler:
         self._h = firwin(taps, 1.0 / max_rate, window=("kaiser", 5.0)) * self._up
         # Input samples a full filter window spans, rounded up to the decimation grid.
         self._keep = (taps // self._up + 2) // self._down * self._down + self._down
+        self.reset()
+
+    def reset(self) -> None:
+        """Begin an independent stream without rebuilding the filter coefficients."""
         self._history = np.zeros(0, dtype=np.float32)
         self._hist_start = 0  # global index of _history[0]; always a multiple of _down
         self._n_in = 0

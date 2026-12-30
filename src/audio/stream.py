@@ -5,14 +5,17 @@
 import contextlib
 import platform
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import sounddevice as sd
 
+from src.audio.portaudio import AudioUnavailableError, sounddevice
 from src.audio.pulse_env import temporary_pulse_sink
 from src.utils.audio_utils import StreamResampler
 from src.utils.logger import logger
+
+if TYPE_CHECKING:
+    import sounddevice as sd
 
 IS_WINDOWS = platform.system() == "Windows"
 WASAPI_LOOPBACK_PREFIX = "wasapi_loopback:"
@@ -61,7 +64,10 @@ def _is_junk_device(name: str) -> bool:
 
 def list_audio_devices() -> AudioDeviceMap:
     """列出所有可用的音频设备（过滤无用虚拟设备 + 补充 PipeWire 设备）"""
-    devices = sd.query_devices()
+    try:
+        devices = sounddevice().query_devices()
+    except AudioUnavailableError:
+        devices = []  # Native loopbacks and named Pulse sources are independent.
     result: AudioDeviceMap = {"input": [], "output": []}
 
     seen_names: set[str] = set()
@@ -227,7 +233,7 @@ def find_device_by_name(name_pattern: str, kind: str = "output") -> int | str | 
     根据名称模糊匹配音频设备。
     先在 PortAudio 设备列表中查找，找不到则返回 PulseAudio 设备名。
     """
-    devices = sd.query_devices()
+    devices = sounddevice().query_devices()
     for idx, dev in enumerate(devices):
         dev_name = dev["name"].lower()
         is_valid = (kind == "input" and dev["max_input_channels"] > 0) or (
@@ -282,7 +288,7 @@ class AudioStream:
             return
         if isinstance(self.device, int):
             try:
-                dev_info = sd.query_devices(self.device)
+                dev_info = sounddevice().query_devices(self.device)
                 dev_name = str(dev_info.get("name", ""))
                 if ".monitor" in dev_name:
                     logger.info(
@@ -297,7 +303,7 @@ class AudioStream:
 
     def _open_sounddevice_input(self, actual_device: int | str | None) -> None:
         """用 sounddevice 打开普通输入设备。"""
-        self._stream = sd.InputStream(
+        self._stream = sounddevice().InputStream(
             device=actual_device,
             samplerate=self.sample_rate,
             channels=self.channels,
@@ -348,11 +354,19 @@ class AudioStream:
         self._active = True
         logger.info(f"WASAPI loopback 已打开 (speaker={target.name}, sr=48000)")
 
+    @property
+    def capture_pid(self) -> int | None:
+        proc = self._pulse_process
+        return proc.pid if proc is not None and proc.poll() is None else None
+
     def _open_pulse_input(self, source_name: str) -> None:
         """用 parec 直接捕获 PulseAudio/PipeWire source，适合 monitor 源。"""
         cmd = [
             "parec",
             f"--device={source_name}",
+            # Without an explicit request parec can deliver 2 s bursts even
+            # though the consumer reads only 40 ms per block.
+            "--latency-msec=40",
             "--format=s16le",
             f"--rate={self.sample_rate}",
             f"--channels={self.channels}",
@@ -361,8 +375,9 @@ class AudioStream:
         try:
             self._pulse_process = subprocess.Popen(
                 cmd,
+                bufsize=0,  # Keep short reads visible to the capture loop.
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
             )
         except FileNotFoundError as e:
             raise RuntimeError("未找到 parec，请安装 pulseaudio-utils") from e
@@ -380,14 +395,14 @@ class AudioStream:
 
         pulse_sink = self.device if isinstance(self.device, str) else None
         with temporary_pulse_sink(pulse_sink):
-            self._stream = sd.OutputStream(
+            self._stream = sounddevice().OutputStream(
                 device=actual_device,
                 samplerate=self.sample_rate,
                 channels=self.channels,
                 blocksize=self.chunk_size,
                 dtype=np.float32,
             )
-        self._stream.start()
+            self._stream.start()
         self._active = True
         logger.info(f"音频输出流已打开 (device={self.device}, sr={self.sample_rate})")
 
@@ -412,17 +427,17 @@ class AudioStream:
                 self._loopback_resampler = StreamResampler(source_rate, self.sample_rate)
             return self._loopback_resampler.process(mono)
 
-        if self._pulse_process is not None:
-            if not self._active or self._pulse_process.stdout is None:
+        proc = self._pulse_process
+        if proc is not None:
+            if not self._active or proc.stdout is None:
                 return None
             byte_count = self.chunk_size * self.channels * 2
-            raw = self._pulse_process.stdout.read(byte_count)
-            if not raw:
-                err = ""
-                if self._pulse_process.stderr is not None:
-                    err = self._pulse_process.stderr.read().decode(errors="ignore").strip()
-                logger.warning(f"PulseAudio输入流无数据: {err}")
-                return None
+            raw = bytearray()
+            while len(raw) < byte_count:
+                part = proc.stdout.read(byte_count - len(raw))
+                if not part:
+                    raise OSError("PulseAudio 采集流已断开或数据不完整。")
+                raw.extend(part)
             audio = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
             return audio.reshape(-1, self.channels).mean(axis=1)
 
@@ -436,6 +451,12 @@ class AudioStream:
         if self._stream is not None and self._active:
             self._stream.write(data.reshape(-1, self.channels))
 
+    def interrupt_capture(self) -> None:
+        """Unblock a pending parec read before joining the capture worker."""
+        proc = self._pulse_process
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+
     def close(self) -> None:
         """关闭音频流"""
         self._active = False
@@ -443,12 +464,16 @@ class AudioStream:
             self._stream.stop()
             self._stream.close()
             self._stream = None
-        if self._pulse_process is not None:
-            self._pulse_process.terminate()
+        proc = self._pulse_process
+        if proc is not None:
+            self.interrupt_capture()
             try:
-                self._pulse_process.wait(timeout=1)
+                proc.wait(timeout=1)
             except subprocess.TimeoutExpired:
-                self._pulse_process.kill()
+                proc.kill()
+                proc.wait(timeout=1)
+            if proc.stdout is not None:
+                proc.stdout.close()
             self._pulse_process = None
         if self._loopback_recorder is not None:
             with contextlib.suppress(Exception):

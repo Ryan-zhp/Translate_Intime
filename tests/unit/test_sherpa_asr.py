@@ -205,3 +205,110 @@ def test_sensevoice_event_tags_block_new_short_word_exceptions():
         assert asr._recognize_with(Recognizer(), pcm, "fixed") is None, event
     event = "Speech"
     assert asr._recognize_with(Recognizer(), pcm, "fixed") == "No."
+
+
+def test_quiet_chunk_gain_is_bounded_and_rejects_silence_clicks_and_steady_noise():
+    from src.engines.pipeline.sherpa_asr import _quiet_speech_gain
+
+    levels = np.repeat(np.array([0, 0, 0, 1, 1, 1, 1, 1, 1, 1], dtype=np.float32), 512)
+    for quiet in [np.zeros(8192), np.full(8192, 0.001), levels / 32768, levels[:1024]]:
+        assert _quiet_speech_gain(quiet) == 1
+    click = np.zeros(8192)
+    click[1024] = 0.08
+    assert _quiet_speech_gain(click) == 1
+    assert _quiet_speech_gain(levels * 0.25) == 1
+    assert _quiet_speech_gain(levels * 0.001) == 32
+    assert _quiet_speech_gain(levels * 0.0625) == 2
+
+
+def test_low_level_sensevoice_tail_survives_without_promoting_noise_callouts():
+    from unittest.mock import Mock
+
+    from src.engines.pipeline.model_catalog import SENSEVOICE
+
+    asr = SherpaOnnxAsr(model_id=SENSEVOICE)
+    recognizer = Mock()
+    stream = _OfflineStream()
+    recognizer.create_stream.return_value = stream
+    values = np.repeat(np.array([0, 0, 0, 32, 32, 32, 32, 32, 32, 32] * 4, dtype="<i2"), 512)
+    stream.result.text = "No."
+    assert asr._recognize_with(recognizer, values.tobytes(), "fixed") is None
+    assert stream.samples is not None and len(stream.samples) == len(values)
+    assert max(stream.samples) == 32 * 32 / 32768
+    stream.result.text = "a quiet sentence"
+    assert asr._recognize_with(recognizer, values.tobytes(), "fixed") == stream.result.text
+
+
+def test_sensevoice_short_answers_use_separate_and_embedded_events() -> None:
+    from src.engines.pipeline.model_catalog import SENSEVOICE
+
+    asr = SherpaOnnxAsr(model_id=SENSEVOICE)
+    pcm = np.full(6400, 3000, dtype=np.int16).tobytes()
+
+    class Recognizer(_OfflineRecognizer):
+        def __init__(self, result):
+            super().__init__()
+            self.result = result
+
+        def decode_stream(self, stream):
+            stream.result = self.result
+
+    for result in (
+        SimpleNamespace(text="Left.", event="<|Noise|>"),
+        {"text": "No.", "event": "<|BGM|>"},
+        {"text": "Up!", "event": "Music"},
+        {"text": "<|en|><|Applause|>No."},
+        SimpleNamespace(text="", event="<|Speech|>"),
+    ):
+        assert asr._recognize_with(Recognizer(result), pcm, "fixed") is None
+    for result in (
+        SimpleNamespace(text="Okay.", event=None),
+        {"text": "Okay.", "event": "<|Speech|>"},
+    ):
+        assert asr._recognize_with(Recognizer(result), pcm, "fixed") == "Okay."
+    result = SimpleNamespace(text="Yes.", event="<|BGM|>")
+    assert asr._recognize_with(Recognizer(result), pcm, "fixed") == "Yes."
+    assert asr._recognize_with(Recognizer(result), bytes(len(pcm)), "fixed") is None
+    result = {"text": "<|Music|>Go to the left."}
+    assert asr._recognize_with(Recognizer(result), pcm, "fixed") == "Go to the left."
+
+
+def test_sensevoice_broadband_noise_is_not_a_spoken_reply() -> None:
+    from src.engines.pipeline.model_catalog import SENSEVOICE
+
+    asr = SherpaOnnxAsr(model_id=SENSEVOICE)
+    noise = np.random.default_rng(42).normal(0, 2400, 16000).astype("<i2")
+    voiced = noise.copy()
+    voiced[4000:8000] = 8000 * np.sin(2 * np.pi * 180 * np.arange(4000) / 16000)
+
+    class Recognizer(_OfflineRecognizer):
+        def decode_stream(self, stream):
+            stream.result = SimpleNamespace(text=word, event="<|Speech|>")
+
+    for word in ("Okay.", "No.", "Yes!", "Left!", "撤！"):
+        assert asr._recognize_with(Recognizer(), noise.tobytes(), "fixed") is None
+        assert asr._recognize_with(Recognizer(), voiced.tobytes(), "fixed") == word
+    word = "Okay, go left!"
+    assert asr._recognize_with(Recognizer(), noise.tobytes(), "fixed") == word
+
+
+def test_sensevoice_tail_recheck_requires_sustained_discarded_signal():
+    from src.engines.pipeline.model_catalog import SENSEVOICE
+
+    asr = SherpaOnnxAsr(model_id=SENSEVOICE, auto_download=False)
+    recognizer = _OfflineRecognizer()
+    asr._recognizers["fixed"] = recognizer
+    asr._started = True
+    voiced = np.full(32000, 6000, dtype=np.int16)
+    tail = np.zeros(32000, dtype=np.int16)
+    for suffix in (voiced, tail, tail[:5000]):
+        assert asr.recheck_quiet_tail(np.concatenate([voiced, suffix]).tobytes()) is None
+    tail[16000] = 150
+    assert asr.recheck_quiet_tail(np.concatenate([voiced, tail]).tobytes()) is None
+    assert recognizer.decode_count == 0
+    tail[12000:20000] = 45
+    audio = np.concatenate([voiced, tail]).tobytes()
+    assert asr.recheck_quiet_tail(audio) == "continuous speech"
+    assert recognizer.decode_count == 1
+    asr.stop()
+    assert asr.recheck_quiet_tail(audio) is None

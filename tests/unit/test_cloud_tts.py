@@ -364,8 +364,15 @@ def test_model_download_resumes_after_dropped_connection(tmp_path, monkeypatch) 
             yield payload[start + 100 :]
 
         status = 206 if start else 200
+        end = len(payload) - 1
         yield SimpleNamespace(
-            status_code=status, raise_for_status=lambda: None, iter_bytes=lambda _n: body()
+            status_code=status,
+            headers={
+                "content-length": str(len(payload) - start),
+                "content-range": f"bytes {start}-{end}/{len(payload)}" if start else "",
+            },
+            raise_for_status=lambda: None,
+            iter_bytes=lambda _n: body(),
         )
 
     monkeypatch.setattr(sherpa_tts.httpx, "stream", fake_stream)

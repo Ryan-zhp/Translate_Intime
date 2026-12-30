@@ -1,4 +1,4 @@
-"""Named Linux outputs for live microphone routes; never use the system default."""
+"""Named Linux outputs for speech routes; never use the system default."""
 
 from __future__ import annotations
 
@@ -54,6 +54,10 @@ class PinnedOutput:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
+            # Unbuffered Python I/O still lets a 64 KiB kernel pipe queue
+            # 1.024 s of mono float32 at 16 kHz, including idle silence.
+            # Request 64 ms; Linux rounds up to at least one page.
+            pipesize=4096,
             bufsize=0,
         )
         try:
@@ -81,7 +85,7 @@ class PinnedOutput:
                         return
                     break
                 time.sleep(0.05)
-            raise OSError("无法确认独立输出连接，已拒绝发送麦克风声音。")
+            raise OSError("无法确认独立输出连接，已拒绝发送音频。")
         except Exception:
             self.close()
             raise

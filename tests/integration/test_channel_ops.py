@@ -71,6 +71,7 @@ def window(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(mw.MainWindow, "_ask_unsaved", lambda self, _action: "discard")
     win = mw.MainWindow()
     qtbot.addWidget(win)
+    qtbot.waitUntil(lambda: not win._scanning_devices)
     monkeypatch.setattr(win, "_is_dirty", lambda: False)
     monkeypatch.setattr(win, "_validate_devices_for_start", lambda _c: True)
     monkeypatch.setattr(win, "_sync_overlays_visibility", lambda **_k: None)
@@ -300,3 +301,18 @@ def test_emergency_mute_while_mic_is_connecting(window, qtbot):
     assert control.closed and not window._btn_mute.isEnabled()
     qtbot.waitUntil(lambda: not window._channel_busy, timeout=3000)
     assert not pipeline.active
+
+
+def test_retired_pipeline_cannot_stop_new_game_session(window, qtbot, monkeypatch):
+    from src.core.pipeline import TranslationPipeline
+
+    previous = TranslationPipeline(window._config)
+    previous.channel_lost.connect(window._on_channel_lost)
+    current = _SlowPipeline()
+    current.active.add(Direction.INBOUND)
+    window._pipeline = current
+    messages = []
+    monkeypatch.setattr(window, "_on_error", messages.append)
+    previous.channel_lost.emit(Direction.INBOUND.value, "retired")
+    assert not messages and not window._channel_busy
+    assert current.active == {Direction.INBOUND}

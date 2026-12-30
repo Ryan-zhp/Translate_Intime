@@ -124,6 +124,7 @@ def window(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(mw.MainWindow, "_ask_unsaved", lambda self, _action: "discard")
     win = mw.MainWindow()
     qtbot.addWidget(win)
+    qtbot.waitUntil(lambda: not win._scanning_devices)
 
     tracks = [tmp_path / "a.mp3", tmp_path / "b.mp3"]
     win._music_tracks = tracks

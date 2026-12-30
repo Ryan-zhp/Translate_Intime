@@ -36,6 +36,11 @@ def config(**updates):
     ("update", "problem"),
     [
         ({}, ""),
+        ({"input_device": "named mic"}, "采集时间"),
+        ({"input_device": 0, "input_device_name": "sink.monitor"}, "真实麦克风"),
+        ({"input_device": 1, "input_device_name": "Stereo Mix"}, "真实麦克风"),
+        ({"input_device": 2, "input_device_name": "USB Headset"}, ""),
+        ({"input_device": "named mic", "mic_mode": "continuous"}, ""),
         ({"mic_hold_key": ""}, "设置"),
         ({"mic_hold_key": "<ctrl>+<alt>+m"}, "冲突"),
         ({"music_hold_key": "<f10>", "music_play_mode": "hold"}, "冲突"),
@@ -59,6 +64,7 @@ def test_capture_gate_rejects_private_prepress_and_old_queue(monkeypatch):
     control = MicControl("hold")
     cap = AudioCapture(OUT, 1)
     cap.mic_control = control
+    cap._hold_clock.synchronize(lambda: 11.95)
     sent = []
     cap.on_pcm = sent.append
     cap._callback(PCM, 640, {}, 0)
@@ -251,8 +257,13 @@ def test_press_changes_between_capture_and_engine_dispatch(make_pipeline):
 
 
 @pytest.mark.parametrize("mic_first", [True, False])
-def test_direct_and_game_voice_conflict_in_both_start_orders(make_pipeline, monkeypatch, mic_first):
-    pipeline, _ = make_pipeline(mic_mode="direct", vad_game_enabled=False)
+@pytest.mark.parametrize(
+    "route", [{"mic_mode": "direct"}, {"monitor_device": 4, "monitor_device_name": "Headphones"}]
+)
+def test_exclusive_and_game_voice_conflict_in_both_start_orders(
+    make_pipeline, monkeypatch, mic_first, route
+):
+    pipeline, _ = make_pipeline(vad_game_enabled=False, **route)
     monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: 12)
     first, second = (OUT, IN) if mic_first else (IN, OUT)
     pipeline.start_channel(first, play_voice=True)
@@ -314,3 +325,217 @@ def test_pinned_output_open_failure_closes_capture_and_authorization(
         engine.stop_direction.assert_called_once_with(OUT)
     else:
         engine.start_direction.assert_not_called()
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_stopping_game_on_shared_player_keeps_only_mic(make_pipeline, monkeypatch, restart):
+    pipeline, _ = make_pipeline(vad_game_enabled=False)
+    monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: 12)
+    monkeypatch.setattr(pipeline, "_validate_feedback_routes", lambda _: None)
+    pipeline.start_channel(OUT, play_voice=True)
+    pipeline.start_channel(IN, play_voice=True)
+    monkeypatch.setattr(AudioPlayer, "_query_device", lambda self: None)
+    player = AudioPlayer(8)
+    player._running = True
+    pipeline._player = player
+    for data in (b"first", b"last"):
+        pipeline._on_engine_audio(IN, b"game")
+        pipeline._on_engine_audio(OUT, data)
+    game_generation = player._queue.queue[0][0]
+    mic_generation = player._queue.queue[1][0]
+    pipeline.stop_channel(IN)
+    pipeline._on_engine_audio(IN, b"late")
+    assert pipeline._player is player
+    assert not player._is_current(game_generation)
+    assert player._is_current(mic_generation)
+    assert player.queued_seconds == 9 / 32000
+    expected = [b"first", b"last"]
+    if restart:
+        pipeline.start_channel(IN, play_voice=True)
+        pipeline._on_engine_audio(IN, b"new")
+        expected.append(b"new")
+    assert [item[1] for item in player._queue.queue] == expected
+
+
+@pytest.mark.parametrize("direction", [IN, OUT])
+def test_old_callback_crossing_restart_never_reaches_shared_output(
+    make_pipeline, monkeypatch, direction
+):
+    pipeline, _ = make_pipeline(vad_game_enabled=False)
+    monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: 12)
+    monkeypatch.setattr(pipeline, "_validate_feedback_routes", lambda _: None)
+    pipeline.start_channel(OUT, play_voice=True)
+    pipeline.start_channel(IN, play_voice=True)
+    player = pipeline._player
+
+    def restart():
+        pipeline.stop_channel(direction)
+        pipeline.start_channel(direction, play_voice=True)
+
+    # Force the stop/start between the initial callback guard and enqueue.
+    pipeline._ducker = Mock()
+    pipeline._ducker.pulse.side_effect = restart
+    pipeline._on_engine_audio(direction, b"old")
+    pipeline._ducker.pulse.side_effect = None
+    pipeline._on_engine_audio(direction, b"new")
+    player.play.assert_called_once_with(b"new", game=direction == IN)
+
+
+@pytest.mark.parametrize("direction", [IN, OUT])
+@pytest.mark.parametrize("device", ["sf27.sink", 8, None])
+def test_regular_translation_pins_named_output_before_start(
+    make_pipeline, monkeypatch, direction, device
+):
+    pipeline, _ = make_pipeline(output_device=device, vad_game_enabled=False)
+    monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: 12)
+    monkeypatch.setattr(pipeline, "_validate_feedback_routes", lambda _: None)
+    pipeline.start_channel(direction, play_voice=True)
+    if isinstance(device, str):
+        pipeline._player.assert_has_calls([call.pin_output(), call.start()])
+    else:
+        pipeline._player.pin_output.assert_not_called()
+        pipeline._player.start.assert_called_once()
+
+
+@pytest.mark.parametrize("direction", [IN, OUT])
+def test_unavailable_named_output_never_starts_default_or_leaves_capture(
+    make_pipeline, monkeypatch, direction
+):
+    pipeline, engine = make_pipeline(output_device="gone", vad_game_enabled=False)
+    monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: 12)
+    monkeypatch.setattr(pipeline, "_validate_feedback_routes", lambda _: None)
+    sink = MagicMock()
+    sink.pin_output.side_effect = OSError("missing sink")
+    factory = Mock(return_value=sink)
+    monkeypatch.setattr("src.core.pipeline.AudioPlayer", factory)
+    with pytest.raises(OSError, match="missing sink"):
+        pipeline.start_channel(direction, play_voice=True)
+    factory.assert_called_once_with("gone")
+    sink.start.assert_not_called()
+    sink.stop.assert_called_once()
+    engine.stop_direction.assert_called_once_with(direction)
+    assert not pipeline.active_channels() and pipeline._player is None
+    assert pipeline._capture_inbound is None and pipeline._capture_outbound is None
+
+
+def test_session_passes_saved_names_to_each_device_before_open(make_pipeline):
+    pipeline, _ = make_pipeline(
+        input_device=1,
+        input_device_name="USB Mic",
+        monitor_device=4,
+        monitor_device_name="Headphones",
+    )
+    pipeline.start_channel(OUT, play_voice=True)
+    assert pipeline._capture_outbound.expected_device_name == "USB Mic"
+    assert pipeline._player.expected_device_name == "CABLE Input"
+    assert pipeline._monitor.expected_device_name == "Headphones"
+
+
+@pytest.mark.parametrize("release_frame", [False, True])
+def test_hold_aec_never_joins_partial_blocks_across_presses(make_pipeline, release_frame):
+    from src.core.echo_canceller import EchoCanceller, PlaybackReference
+
+    pipeline, engine = make_pipeline()
+    control = MicControl("hold")
+    pipeline.start_channel(OUT, play_voice=False, mic_control=control)
+    pipeline._aec = EchoCanceller(PlaybackReference())
+    feed = pipeline._capture_outbound.on_held_pcm
+    control.hold(True)
+    feed(PCM[:160], control.stamp())
+    engine.send_pcm.assert_not_called()
+    feed(PCM[:320], control.stamp())  # one full block and 80 samples left over
+    control.hold(False)
+    if release_frame:
+        feed(b"", 0)
+    control.hold(True)
+    feed(bytes(320), control.stamp())
+    engine.finish_utterance.assert_called_once_with(OUT)
+    assert engine.send_pcm.call_args_list == [call(OUT, PCM[:320]), call(OUT, bytes(320))]
+
+
+def test_fault_during_hold_revokes_mic_without_committing_partial_utterance(
+    make_pipeline, monkeypatch
+):
+    from types import SimpleNamespace
+
+    now = 100.0
+    monkeypatch.setattr("src.core.mic_control.time", SimpleNamespace(monotonic=lambda: now))
+    pipeline, engine = make_pipeline()
+    control = MicControl("hold")
+    pipeline.start_channel(OUT, play_voice=False, mic_control=control)
+    errors = []
+    pipeline.channel_lost.connect(lambda direction, msg: errors.append((direction, msg)))
+    cap = AudioCapture(OUT, 1)
+    cap.mic_control = control
+    cap.on_held_pcm = pipeline._capture_outbound.on_held_pcm
+    cap.on_error = pipeline._capture_outbound.on_error
+    cap._hold_clock.synchronize(lambda: 5.0)
+    control.hold(True)
+    now += 0.1
+    cap._callback(PCM, 640, {"current_time": 5.1, "input_buffer_adc_time": 5.06}, 0)
+    cap._deliver_input(*cap._raw.get_nowait())
+    now += 0.04
+    cap._callback(PCM, 640, {}, 0)
+    assert cap._raw.get_nowait() == (0, bytes(len(PCM)))  # simulate eviction
+    now += 0.04
+    cap._callback(PCM, 640, {"current_time": 5.18, "input_buffer_adc_time": 5.14}, 0)
+    cap._deliver_input(*cap._raw.get_nowait())
+    assert control.closed and len(errors) == 1
+    assert errors[0][0] == OUT.value and "采集时间" in errors[0][1] and "断开" not in errors[0][1]
+    engine.send_pcm.assert_called_once_with(OUT, PCM)
+    engine.finish_utterance.assert_not_called()
+
+
+@pytest.mark.parametrize("ppm", [-50, 0, 50])
+def test_stream_drift_cannot_move_a_late_block_across_key_down(monkeypatch, ppm):
+    from types import SimpleNamespace
+
+    from src.core.mic_control import HoldCaptureClock
+
+    now = 0.0
+    monkeypatch.setattr("src.core.mic_control.time", SimpleNamespace(monotonic=lambda: now))
+
+    def native(t):
+        return 5.0 + t * (1 + ppm * 1e-6)
+
+    clock = HoldCaptureClock()
+    control = MicControl("hold")
+    for second in range(3600):
+        now = float(second)
+        if second == 0 or clock.needs_sync():
+            clock.synchronize(lambda t=now: native(t))
+        # Include the idle callback just before key-down and every frame
+        # thereafter. A missing second of callbacks is itself a stall.
+        for start in (0.24, 0.28, 0.32, 0.36, 0.4, 0.44):
+            if start == 0.28:
+                now = second + 0.401
+                control.hold(True)
+            now = second + start + 0.16
+            stamp = clock.stamp(
+                control,
+                {
+                    "current_time": native(second + start + 0.04),
+                    "input_buffer_adc_time": native(second + start),
+                },
+                0.04,
+            )
+            assert stamp == (0 if start <= 0.4 else control.stamp())
+        control.hold(False)
+    assert not clock.failed
+
+
+def test_route_failure_revokes_hold_without_finishing_or_reporting_unplug(make_pipeline):
+    from src.audio.hold_input import UNSAFE_INPUT, HoldRouteError
+
+    pipeline, engine = make_pipeline()
+    control = MicControl("hold")
+    pipeline.start_channel(OUT, play_voice=False, mic_control=control)
+    errors = []
+    pipeline.channel_lost.connect(lambda direction, msg: errors.append((direction, msg)))
+    control.hold(True)
+    capture = pipeline._capture_outbound
+    capture.on_error(HoldRouteError(UNSAFE_INPUT))
+    capture.on_held_pcm(PCM, 1)
+    assert control.closed and errors == [(OUT.value, UNSAFE_INPUT)]
+    engine.finish_utterance.assert_not_called()
+    engine.send_pcm.assert_not_called()

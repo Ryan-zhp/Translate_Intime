@@ -10,10 +10,11 @@ import time
 from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from enum import StrEnum
 
-from src.core.latency import AudioTrace, CaptionTrace, InferenceMetrics
+from src.core.latency import AudioTrace, CaptionTrace, InferenceMetrics, PreviewEvent
 from src.core.latency import InferenceStage as Stage
-from src.engines.base import EngineCallbacks, EngineMode
+from src.engines.base import CaptionUpdate, EngineCallbacks, EngineMode
 from src.engines.pipeline.asr import AsrBackend, DashScopeAsr, UnconfiguredAsr
 from src.engines.pipeline.cloud_asr import DoubaoFlashAsr, QwenFlashAsr
 from src.engines.pipeline.cloud_tts import CosyVoiceTts, DoubaoTts, FallbackTts, OpenAICompatTts
@@ -27,7 +28,7 @@ from src.engines.pipeline.llm_mt import (
     HyMtLocal,
     hymt_model,
 )
-from src.engines.pipeline.model_catalog import asr_language_problem, channel_asr_model
+from src.engines.pipeline.model_catalog import SENSEVOICE, asr_language_problem, channel_asr_model
 from src.engines.pipeline.mt import ArgosMt, AutoMt, MtBackend, MyMemoryMt, UnconfiguredMt
 from src.engines.pipeline.qwen_asr import QwenLocalAsr, is_qwen_asr_model
 from src.engines.pipeline.sentence_split import (
@@ -187,6 +188,7 @@ _PREVIEW_MIN_BYTES = int(0.8 * 16000) * 2
 _PREVIEW_STEP_BYTES = int(0.5 * 16000) * 2
 _PREVIEW_MIN_INTERVAL_S = 0.8
 _PREVIEW_MAX_INTERVAL_S = 3.0
+_FIRST_DRAFT_RETRY_S = 1.5
 # Preview runs MT about once a second, so only for backends without per-call cost.
 _LOCAL_MT_BACKENDS = frozenset({"auto", "nllb", "argos", "hymt"})
 
@@ -238,6 +240,7 @@ class _Job:
     end_turn: bool = False
     caption: CaptionTrace | None = None
     preview: _PreviewDecode | None = None
+    queued_at: float | None = None
 
 
 class _AsrLane:
@@ -271,6 +274,28 @@ class _PendingText:
     end_turn: bool = False
     caption: CaptionTrace | None = None
     mid_speech: bool = False
+    generation: int = 0
+    whole_checked: bool = False
+    whole_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _FinalTranslation:
+    direction: Direction
+    pending: _PendingText
+    queued_at: int
+
+
+class _PreviewOutcome(StrEnum):
+    """One synchronous attempt, separate from cumulative worker counters."""
+
+    LOCK_BUSY = "lock_busy"
+    FINAL_PRIORITY = "final_priority"
+    STALE_INPUT = "stale_input"
+    WARMING_UP = "warming_up"
+    EMPTY = "empty"
+    STALE_RESULT = "stale_result"
+    PUBLISHED = "published"
 
 
 @dataclass
@@ -285,11 +310,13 @@ class _PreviewState:
     decode: _PreviewDecode | None = None
     tried_pause: bool = False
     slow_prefix: bool = False
+    retry: tuple[int, CaptionTrace | None] | None = None
 
 
 @dataclass
 class _TtsJob:
     direction: Direction
+    session: int
     text: str
     language: str
     generation: int = 0
@@ -532,8 +559,18 @@ def build_economy_mt(config: AppConfigModel) -> MtBackend:
     )
     mt_pref = getattr(config, "economy_mt_backend", "nllb") or "nllb"
     if offline.enabled():
+        if mt_pref == "hymt":
+            model = hymt_model(config.economy_hymt_model)
+            if model.id != config.economy_hymt_model:
+                raise offline.OfflineError("未知的离线 Hy-MT 模型")
+            return HyMtLocal(
+                repo_id=model.repo_id,
+                filename=model.filename,
+                device_preference=mt_device,
+                auto_download=False,
+            )
         if mt_pref != "nllb":
-            raise offline.OfflineError("离线模式只允许 NLLB 本地翻译")
+            raise offline.OfflineError("离线模式只允许 NLLB 或 Hy-MT 本地翻译")
         from src.engines.pipeline.nllb_mt import NllbCt2Mt
 
         return NllbCt2Mt(model_id=nllb_model, device_preference=mt_device, auto_download=False)
@@ -696,12 +733,12 @@ class EconomyPipelineEngine:
         self._started_asrs: list[AsrBackend] = []
         self.inference = InferenceMetrics()
         self._mt: MtBackend = mt or UnconfiguredMt()
-        # Offline NLLB bypasses the online AutoMt factory and its normal cache.
+        # Offline MT bypasses the online fallback chain and its normal cache.
         # Honour the same user limit, including zero, for preview → final reuse.
         if offline.enabled() and config.economy_mt_cache_size > 0:
             from src.engines.pipeline.nllb_mt import NllbCt2Mt
 
-            if isinstance(self._mt, NllbCt2Mt):
+            if isinstance(self._mt, (NllbCt2Mt, HyMtLocal)):
                 self._mt = CachedMt(self._mt, max_entries=config.economy_mt_cache_size)
         self._glossary = Glossary(config.glossary)
         self._tts: TtsBackend = tts or UnconfiguredTts()
@@ -723,6 +760,9 @@ class EconomyPipelineEngine:
         )
         self._buffers: dict[Direction, UtteranceBuffer] = {
             Direction.OUTBOUND: UtteranceBuffer(
+                # A VAD close after a soft split can strand a sub-minimum tail.
+                # Hold-to-talk has its own explicit boundary; do not cut it early.
+                allow_short_gap=config.vad_enabled and config.mic_mode == "continuous",
                 end_silence_ms=silence,
                 min_ms=min_ms,
                 max_ms=max_ms,
@@ -747,6 +787,16 @@ class EconomyPipelineEngine:
         self._lane = {d: lane for lane in self._lanes for d in lane.directions}
         # Cache, fallback selection, sentence IDs and the speech queue have a single owner at a time.
         self._mt_lock = threading.Lock()
+        # A single FIFO owns local final translations, not the ASR or capture threads.
+        # Only text and timing metadata cross this boundary; never retain the PCM.
+        self._async_mt = config.economy_asr_backend == "local" and config.economy_mt_backend in (
+            "nllb",
+            "hymt",
+        )
+        self._mt_worker: threading.Thread | None = None
+        self._mt_jobs: queue.Queue[_FinalTranslation] = queue.Queue(maxsize=4)
+        self._mt_counts = dict.fromkeys(Direction, 0)
+        self._mt_counts_lock = threading.Lock()
         self._local_sessions = dict.fromkeys(Direction, 0)
         # A reset can happen before stop_direction or between replay windows. Never
         # assign leftover buffered PCM to the new session at poll/flush time.
@@ -775,11 +825,17 @@ class EconomyPipelineEngine:
         self._preview_mt = mt_pref in _LOCAL_MT_BACKENDS and not (
             mt_pref == "hymt" and not hymt_model(config.economy_hymt_model).preview
         )
+        # Replay can vary the first-translation budget without changing the app
+        # or extending the lifetime of follow-up drafts in the same utterance.
+        self._untranslated_retry_s = _FIRST_DRAFT_RETRY_S
         # Bumped on every commit; a preview started before it must not overwrite the result.
         self._preview_lock = threading.Lock()
         self._preview_gen: dict[Direction, int] = dict.fromkeys(Direction, 0)
         self._chunk_seq: dict[Direction, int] = dict.fromkeys(Direction, 0)
         self._preview_state: dict[Direction, _PreviewState] = {}
+        # Enqueue retires _PreviewState before final ASR runs. Retain only the
+        # identity of the displayed prefix, never another copy of its audio.
+        self._shown_preview: dict[Direction, tuple[int, CaptionTrace]] = {}
         self._tts_worker: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._tts_stop_event = threading.Event()
@@ -822,6 +878,11 @@ class EconomyPipelineEngine:
         return tgt, src
 
     def _ensure_worker(self, direction: Direction) -> None:
+        if self._async_mt and self._mt_worker is None:
+            self._mt_worker = threading.Thread(
+                target=self._mt_loop, name="economy-final-mt", daemon=True
+            )
+            self._mt_worker.start()
         lane = self._lane[direction]
         if lane.worker is not None and lane.worker.is_alive():
             return
@@ -856,30 +917,43 @@ class EconomyPipelineEngine:
                 unique.append(asr)
         return unique
 
+    @staticmethod
+    def _start_backend(backend: AsrBackend | MtBackend | TtsBackend) -> None:
+        # Failed starts are not registered for close(), but may already own resources.
+        try:
+            backend.start()
+        except Exception:
+            with suppress(Exception):
+                backend.stop()
+            raise
+
     def _ensure_asr_started(self, asr: AsrBackend) -> None:
         if any(asr is started for started in self._started_asrs):
             return
-        asr.start()
+        self._start_backend(asr)
         self._started_asrs.append(asr)
 
     def _ensure_backends(self) -> None:
         if self._backends_started:
             return
-        self._mt.start()
+        self._start_backend(self._mt)
         self._backends_started = True
 
     def preload_local(self, directions: tuple[Direction, ...]) -> None:
         """Start exactly the same lazy backends used by start_direction, without capture."""
-        if (
-            self._active
-            or not directions
-            or self._config.economy_asr_backend != "local"
-            or self._config.economy_mt_backend not in ("nllb", "hymt")
-        ):
-            raise ValueError("只能预加载空闲的本地识别和翻译模型")
-        for direction in directions:
-            self._ensure_asr_started(self._asr_for(direction))
-        self._ensure_backends()
+        with self._lifecycle_lock:
+            if self._stop_event.is_set():
+                raise ValueError("引擎已关闭，无法预加载模型")
+            if (
+                self._active
+                or not directions
+                or self._config.economy_asr_backend != "local"
+                or self._config.economy_mt_backend not in ("nllb", "hymt")
+            ):
+                raise ValueError("只能预加载空闲的本地识别和翻译模型")
+            for direction in directions:
+                self._ensure_asr_started(self._asr_for(direction))
+            self._ensure_backends()
 
     @property
     def preloaded(self) -> bool:
@@ -894,7 +968,7 @@ class EconomyPipelineEngine:
         # Loading a voice model costs RAM and time, so wait for a channel that speaks.
         if self._tts_started:
             return
-        self._tts.start()
+        self._start_backend(self._tts)
         self._tts_started = True
 
     def start_direction(self, direction: Direction, *, play_voice: bool = False) -> bool:
@@ -1061,6 +1135,8 @@ class EconomyPipelineEngine:
         result = buf.take_segment(force=end_turn)
         if result and not self._stale_text(direction, session):
             chunk, last_pcm, mid_speech, caption = result
+            if caption is not None and last_pcm is not None:
+                caption.last_pcm = last_pcm
             if not end_turn:
                 self._log_flush(direction, chunk)
             self._enqueue(
@@ -1106,6 +1182,8 @@ class EconomyPipelineEngine:
         )
         with self._preview_lock:
             state = self._preview_state.pop(direction, None)
+            if state is not None and state.retry is not None:
+                self.inference.preview_event(direction, PreviewEvent.RETRY_REPLACED)
             if (
                 state is not None
                 and state.generation == self._preview_gen[direction]
@@ -1114,6 +1192,9 @@ class EconomyPipelineEngine:
                 job.preview = state.decode
             self._chunk_seq[direction] += 1
         jobs = self._lane[direction].jobs
+        job.queued_at = time.monotonic()
+        if caption is not None and caption.asr_queued is None:
+            caption.asr_queued = job.queued_at
         try:
             jobs.put_nowait(job)
         except queue.Full:
@@ -1221,6 +1302,12 @@ class EconomyPipelineEngine:
                 break
             lane.busy.set()
             try:
+                if job.caption is not None and job.caption.asr_dequeued is None:
+                    job.caption.asr_dequeued = time.monotonic()
+                if job.queued_at is not None:
+                    self.inference.record_queue(
+                        job.direction, job.last_pcm, job.queued_at, time.monotonic()
+                    )
                 self._process_job(job)
             except Exception as exc:
                 if self._stop_event.is_set():
@@ -1232,13 +1319,24 @@ class EconomyPipelineEngine:
                 lane.jobs.task_done()
 
     def _enqueue_tts(
-        self, direction: Direction, text: str, language: str, trace: AudioTrace | None = None
+        self,
+        direction: Direction,
+        text: str,
+        language: str,
+        trace: AudioTrace | None = None,
+        *,
+        session: int | None = None,
     ) -> None:
-        if self._stop_event.is_set():
+        # A reset can race the loop submitting a long translation. Never stamp
+        # a continuation with the new session merely because it arrived late.
+        if session is None:
+            session = trace.session if trace is not None else self._session(direction)
+        if self._stale_text(direction, session):
             return
         self._ensure_tts_worker()
         job = _TtsJob(
             direction=direction,
+            session=session,
             text=text,
             language=language,
             generation=self._tts_generation[direction],
@@ -1259,7 +1357,9 @@ class EconomyPipelineEngine:
         self._tts_generation[direction] += 1
 
     def _tts_job_stale(self, job: _TtsJob) -> bool:
-        return job.generation != self._tts_generation[job.direction]
+        return job.generation != self._tts_generation[job.direction] or self._stale_text(
+            job.direction, job.session
+        )
 
     def _tts_worker_loop(self) -> None:
         while not self._tts_stop_event.is_set():
@@ -1290,6 +1390,8 @@ class EconomyPipelineEngine:
                         self._callbacks.on_traced_audio(
                             job.direction, pcm, replace(job.trace, synthesized=time.monotonic())
                         )
+                    elif self._callbacks.on_session_audio is not None:
+                        self._callbacks.on_session_audio(job.direction, pcm, job.session)
                     else:
                         self._callbacks.on_audio(job.direction, pcm)
                 elif getattr(self._tts, "warming_up", False):
@@ -1306,7 +1408,10 @@ class EconomyPipelineEngine:
                 self._tts_queue.task_done()
 
     def _preview_loop(self, lane: _AsrLane) -> None:
-        while not self._stop_event.wait(_PREVIEW_TICK_S):
+        self._run_previews(lane, _PREVIEW_TICK_S)
+
+    def _run_previews(self, lane: _AsrLane, tick: float) -> None:
+        while not self._stop_event.wait(tick):
             directions = [d for d in lane.directions if d in self._active]
             if len(directions) == 2:
                 # Serve the least recently decoded segment first. An idle tick
@@ -1324,6 +1429,10 @@ class EconomyPipelineEngine:
         last = state.at if state and state.generation == self._preview_gen[direction] else 0.0
         return last, direction == Direction.OUTBOUND
 
+    def _draft_blocked(self, direction: Direction) -> bool:
+        # A split-callback consumer needs the current source until its MT returns.
+        return self._callbacks.on_caption is None and bool(self.pending_translations(direction))
+
     def _preview_once(self, direction: Direction) -> None:
         """Show a provisional recognition + translation of the speech being captured.
 
@@ -1332,7 +1441,11 @@ class EconomyPipelineEngine:
         """
         # Committed work has priority; skip a round rather than compete for the CPU.
         lane = self._lane[direction]
-        if lane.has_priority_work() or direction in self._deferred_asr_jobs:
+        if (
+            lane.has_priority_work()
+            or direction in self._deferred_asr_jobs
+            or self._draft_blocked(direction)
+        ):
             return
         asr = self._asr_for(direction)
         if not getattr(asr, "configured", False) or not getattr(asr, "preview_supported", True):
@@ -1345,6 +1458,30 @@ class EconomyPipelineEngine:
                 state = _PreviewState(generation=generation, chunk_seq=chunk_seq)
                 self._preview_state[direction] = state
         now = time.monotonic()
+        # Only the first skipped draft gets another chance. Never hold a queue
+        # of superseded prefixes or decode identical audio just to retry MT.
+        if state.retry is not None:
+            session, caption = state.retry
+            budget = _FIRST_DRAFT_RETRY_S
+            if caption is not None and caption.translation is None:
+                budget = self._untranslated_retry_s
+            if self._stale_text(direction, session):
+                state.retry = None
+            elif now - state.at > budget:
+                self.inference.preview_event(direction, PreviewEvent.RETRY_EXPIRED)
+                state.retry = None
+            elif not any(other.waiting_for_mt.is_set() for other in self._lanes):
+                self._translate_preview(
+                    direction, state, session, caption, time.perf_counter(), retry=True
+                )
+                return
+        self._decode_preview(direction, state, asr, now)
+
+    def _decode_preview(
+        self, direction: Direction, state: _PreviewState, asr: AsrBackend, now: float
+    ) -> None:
+        lane = self._lane[direction]
+        generation, chunk_seq = state.generation, state.chunk_seq
         # On an independent CPU Qwen lane use the VAD gap to start the likely
         # final pass. Never cut the buffer early or emit this as another draft.
         buf = self._buffers[direction]
@@ -1377,7 +1514,7 @@ class EconomyPipelineEngine:
         step = max(_PREVIEW_STEP_BYTES, min(state.audio_len // 2, 2 * 32000))
         if len(audio) < _PREVIEW_MIN_BYTES or len(audio) - state.audio_len < (1 if pause else step):
             return
-        source_lang, target_lang = self._langs_for(direction)
+        source_lang, _ = self._langs_for(direction)
         started = time.perf_counter()
         overlap = self._asr_audio_tail[direction]
         # Keep the first draft independent. Extra prefix re-decodes can wait while
@@ -1414,10 +1551,17 @@ class EconomyPipelineEngine:
                     return
                 state.tried_pause = True
                 stage = Stage.PAUSE_ASR
+            asr_started = time.monotonic()
             with self.inference.measure(direction, stage):
                 text = asr.recognize(overlap + audio, language=source_lang)
+            asr_finished = time.monotonic()
             took = time.perf_counter() - started
             text = (text or "").strip()
+            if caption is not None and text:
+                if caption.asr_started is None:
+                    caption.asr_started = asr_started
+                if caption.asr_finished is None:
+                    caption.asr_finished = asr_finished
             if decode is not None and text:
                 decode.text = text
                 if pause:
@@ -1431,48 +1575,97 @@ class EconomyPipelineEngine:
         state.slow_prefix = (
             getattr(asr, "predecode_on_pause", False) is True and took * 32000 >= len(audio) / 2
         )
-        state.at = time.monotonic()
         state.audio_len = len(audio)
-        # Slow decoders (long audio, CPU Whisper) preview less often instead of lagging.
         state.interval = min(_PREVIEW_MAX_INTERVAL_S, max(_PREVIEW_MIN_INTERVAL_S, 2.0 * took))
+        self._present_preview(direction, state, session, caption, text, overlap, started)
+
+    def _present_preview(
+        self,
+        direction: Direction,
+        state: _PreviewState,
+        session: int,
+        caption: CaptionTrace | None,
+        text: str,
+        overlap: bytes,
+        started: float,
+    ) -> None:
+        generation, chunk_seq = state.generation, state.chunk_seq
+        # A new decode retires the old retry even on silence or prefix retraction.
+        if state.retry is not None:
+            self.inference.preview_event(direction, PreviewEvent.RETRY_REPLACED)
+            state.retry = None
+        state.at = time.monotonic()
         if not text or self._stale_text(direction, session):
             return
         pending = self._pending_text.get(direction)
         if pending and self._stale_text(direction, pending.session):
             pending = None
-        combined = self._join_recognized_text(
-            *_continue_text(pending.text if pending else "", text)
-        )
+        combined = self._join_chunk(direction, pending, text, overlap=bool(overlap))
         # A decoder can briefly retract trailing words while resolving the next one.
         # Only suppress exact prefix regressions, never replacements or final corrections.
         if state.shown != combined and state.shown.startswith(combined):
             return
         if pending is not None:
             caption = pending.caption
+        first = not state.shown
         if state.shown != combined:
             if not self._emit_preview(
-                direction, generation, chunk_seq, source=combined, caption=caption
+                direction, generation, chunk_seq, session, combined, caption=caption
             ):
                 return
+            if first:
+                self.inference.preview_event(direction, PreviewEvent.FIRST_SOURCE)
             state.shown = combined
             state.translated_for = ""
-        if not self._preview_mt or combined == state.translated_for or lane.has_priority_work():
+        if not self._preview_mt or combined == state.translated_for:
             return
-        with self.inference.acquire(direction, Stage.PREVIEW_MT_WAIT, self._mt_lock):
-            # Another preview may have held MT while this segment was finalized.
+        if first and self._async_mt:
+            state.retry = (session, caption)
+        self._translate_preview(direction, state, session, caption, started)
+
+    def _translate_preview(
+        self,
+        direction: Direction,
+        state: _PreviewState,
+        session: int,
+        caption: CaptionTrace | None,
+        started: float,
+        *,
+        retry: bool = False,
+    ) -> _PreviewOutcome | None:
+        generation, chunk_seq = state.generation, state.chunk_seq
+        combined = state.shown
+        lane = self._lane[direction]
+        source_lang, target_lang = self._langs_for(direction)
+        # Drafts expire as audio grows. Never queue one behind a final or another
+        # draft; keep the source preview and let the normal final path translate it.
+        with self.inference.measure(direction, Stage.PREVIEW_MT_WAIT):
+            acquired = self._mt_lock.acquire(blocking=False)
+        if not acquired:
+            self.inference.preview_event(direction, PreviewEvent.LOCK_BUSY)
+            return _PreviewOutcome.LOCK_BUSY
+        try:
+            if lane.has_priority_work() or any(
+                other.waiting_for_mt.is_set() for other in self._lanes
+            ):
+                self.inference.preview_event(direction, PreviewEvent.FINAL_PRIORITY)
+                return _PreviewOutcome.FINAL_PRIORITY
             if (
-                lane.has_priority_work()
-                or any(other.waiting_for_mt.is_set() for other in self._lanes)
-                or self._stale_text(direction, session)
+                self._stale_text(direction, session)
                 or generation != self._preview_gen[direction]
                 or chunk_seq != self._chunk_seq[direction]
-                or getattr(self._mt, "warming_up", False)
             ):
-                return
+                return _PreviewOutcome.STALE_INPUT
+            if getattr(self._mt, "warming_up", False):
+                return _PreviewOutcome.WARMING_UP
+            state.retry = None
+            mt_started = time.monotonic()
             with self.inference.measure(direction, Stage.PREVIEW_MT):
                 translated = self._translate_sentence(
                     combined, source_lang=source_lang, target_lang=target_lang
                 )
+        finally:
+            self._mt_lock.release()
         # Budget the full preview pass, including MT, not just recognition.
         cost = time.perf_counter() - started
         state.interval = min(_PREVIEW_MAX_INTERVAL_S, max(_PREVIEW_MIN_INTERVAL_S, 2.0 * cost))
@@ -1481,20 +1674,58 @@ class EconomyPipelineEngine:
             translated
             and not self._stale_text(direction, session)
             and self._emit_preview(
-                direction, generation, chunk_seq, translated=translated, caption=caption
+                direction,
+                generation,
+                chunk_seq,
+                session,
+                combined,
+                translated=translated,
+                caption=caption,
+                mt_started=mt_started,
             )
         ):
             state.translated_for = combined
+            if retry:
+                self.inference.preview_event(direction, PreviewEvent.RETRY_SHOWN)
+            return _PreviewOutcome.PUBLISHED
+        if translated:
+            self.inference.preview_event(direction, PreviewEvent.STALE_RESULT)
+            return _PreviewOutcome.STALE_RESULT
+        return _PreviewOutcome.EMPTY
+
+    def _publish_caption(
+        self,
+        direction: Direction,
+        session: int,
+        generation: int,
+        source: str,
+        translated: str | None = None,
+        *,
+        final: bool = False,
+        source_at: float | None = None,
+    ) -> None:
+        callback = self._callbacks.on_caption
+        if self._mt_worker is not None and callback is not None:
+            callback(
+                direction,
+                CaptionUpdate(session, generation, source, translated or "", final, source_at),
+            )
+        elif translated is None:
+            self._callbacks.on_source_text(direction, source, final)
+        else:
+            self._callbacks.on_translated_text(direction, translated, final)
 
     def _emit_preview(
         self,
         direction: Direction,
         generation: int,
         chunk_seq: int,
+        session: int,
+        source: str,
         *,
-        source: str | None = None,
         translated: str | None = None,
         caption: CaptionTrace | None = None,
+        mt_started: float | None = None,
     ) -> bool:
         with self._preview_lock:
             if (
@@ -1502,17 +1733,41 @@ class EconomyPipelineEngine:
                 or direction not in self._active
                 or generation != self._preview_gen[direction]
                 or chunk_seq != self._chunk_seq[direction]
+                or self._draft_blocked(direction)
             ):
                 return False
-            if source is not None:
-                if caption is not None and caption.source is None:
+            if self._stale_text(direction, session):
+                return False
+            if caption is not None:
+                if caption.source is None:
                     caption.source = time.monotonic()
-                self._callbacks.on_source_text(direction, source, False)
-            if translated is not None:
-                if caption is not None and caption.translation is None:
+                if translated is not None and caption.translation is None:
                     caption.translation = time.monotonic()
-                self._callbacks.on_translated_text(direction, translated, False)
+                    caption.first_mt_started = mt_started
+                self._shown_preview[direction] = (generation, caption)
+            else:
+                self._shown_preview.pop(direction, None)
+            self._publish_caption(direction, session, generation, source, translated)
         return True
+
+    def _withdraw_empty_preview(self, job: _Job) -> None:
+        # A partial can be a false positive. Only its own completed decode may
+        # retract it; a pending sentence may still own real words and a draft.
+        direction = job.direction
+        if job.caption is None or direction in self._pending_text:
+            return
+        with self._preview_lock:
+            shown = self._shown_preview.get(direction)
+            if (
+                shown is None
+                or shown[1] is not job.caption
+                or shown[0] != self._preview_gen[direction]
+                or direction not in self._active
+                or self._stale_text(direction, job.session)
+            ):
+                return
+            del self._shown_preview[direction]
+            self._publish_caption(direction, job.session, shown[0], "", final=True)
 
     @staticmethod
     def _join_recognized_text(previous: str, current: str) -> str:
@@ -1572,18 +1827,40 @@ class EconomyPipelineEngine:
         joiner = " " if previous[-1].isascii() and novel[0].isascii() else ""
         return f"{previous}{joiner}{novel}".strip()
 
-    def _buffer_recognized_text(self, job: _Job, text: str) -> None:
+    def _join_chunk(
+        self, direction: Direction, pending: _PendingText | None, text: str, *, overlap: bool
+    ) -> str:
+        if pending is None:
+            return text.strip()
+        previous, current = _continue_text(pending.text, text)
+        # Only reused audio or cumulative captions can repeat the previous hypothesis.
+        # Treating independent English chunks as prefixes can turn "do not" +
+        # "notice" into "do notice". Keep the existing CJK character merger.
+        if (
+            pending.source_lang == "en"
+            and not overlap
+            and not isinstance(self._asr_for(direction), LiveCaptionsAsr)
+        ):
+            return f"{previous.rstrip()} {current.lstrip()}".strip()
+        return self._join_recognized_text(previous, current)
+
+    def _buffer_recognized_text(self, job: _Job, text: str, *, overlap: bool = False) -> None:
         pending = self._pending_text.get(job.direction)
         if pending is not None and pending.session != job.session:
             pending = None
-        previous = pending.text if pending is not None else ""
-        combined = self._join_recognized_text(*_continue_text(previous, text))
+        if pending is None:
+            # Reserve the caption generation when a new utterance first enters
+            # the stable-text buffer, not when its predecessor finally finishes
+            # MT. Continuous speech can have N+1 queued while N is still being
+            # translated; without this boundary, N's final callback can clear
+            # N+1's draft in the UI because both callbacks share a generation.
+            with self._preview_lock:
+                self._preview_gen[job.direction] += 1
+        combined = self._join_chunk(job.direction, pending, text, overlap=overlap)
         if len(combined) > _PENDING_TEXT_MAX_CHARS:
             # Only reachable while MT is still loading: keep the newest speech bounded.
             combined = combined[-_PENDING_TEXT_MAX_CHARS:]
         caption = pending.caption if pending is not None else job.caption
-        if caption is not None and caption.source is None:
-            caption.source = time.monotonic()
         self._pending_text[job.direction] = _PendingText(
             caption=caption,
             text=combined,
@@ -1600,7 +1877,12 @@ class EconomyPipelineEngine:
             mid_speech=job.mid_speech,
         )
         # Show recognition immediately, but do not translate an unstable phrase.
-        self._callbacks.on_source_text(job.direction, combined, False)
+        if not self._draft_blocked(job.direction):
+            if caption is not None and caption.source is None:
+                caption.source = time.monotonic()
+            self._publish_caption(
+                job.direction, job.session, self._preview_gen[job.direction], combined
+            )
 
     def _flush_stable_text(
         self, *, force: bool = False, directions: tuple[Direction, ...] = tuple(Direction)
@@ -1617,24 +1899,37 @@ class EconomyPipelineEngine:
                 continue
             if getattr(self._mt, "warming_up", False):
                 continue
-            if (
+            complete = (
                 force
                 or pending.end_turn
                 or self._sentence_complete(direction, pending, now, base_pause_s)
-            ):
+            )
+            prefix = None if complete else self._finished_prefix(pending.text)
+            if not complete and prefix is None:
+                complete = self._confirmed_game_boundary(direction, pending)
+                if self._stale_text(direction, pending.session):
+                    self._pending_text.pop(direction, None)
+                    self._asr_audio_tail[direction] = b""
+                    continue
+            if complete:
                 self._pending_text.pop(direction, None)
                 # The overlap tail only belongs to the pending utterance. Keeping
                 # it after commit makes the next sentence start with old speech.
                 self._asr_audio_tail[direction] = b""
                 self._commit(direction, pending)
                 continue
-            prefix = self._finished_prefix(pending.text)
             if prefix is None:
                 continue
             done, rest = prefix
             # Sentences already followed by more speech are final; only the last may grow.
             self._pending_text[direction] = replace(
-                pending, text=rest, pcm=b"", chunk_count=1, created_at=now, caption=None
+                pending,
+                text=rest,
+                pcm=b"",
+                chunk_count=1,
+                created_at=now,
+                caption=None,
+                whole_text=None,
             )
             self._commit(
                 direction,
@@ -1647,7 +1942,11 @@ class EconomyPipelineEngine:
         busy.set()
         try:
             with self._preview_lock:
+                pending.generation = self._preview_gen[direction]
                 self._preview_gen[direction] += 1
+            if pending.caption is not None:
+                pending.caption.committed = time.monotonic()
+            self.inference.record_stability(direction, pending.updated_at)
             self._translate_stable_text(direction, pending)
         finally:
             if not already_busy:
@@ -1741,33 +2040,77 @@ class EconomyPipelineEngine:
     def _stale_text(self, direction: Direction, session: int) -> bool:
         return self._stop_event.is_set() or session != self._session(direction)
 
+    def _confirmed_game_boundary(self, direction: Direction, pending: _PendingText) -> bool:
+        """Move the normal whole pass forward instead of waiting through another turn."""
+        if (
+            direction != Direction.INBOUND
+            or pending.source_lang != "en"
+            or not self._async_mt
+            or pending.whole_checked
+            or pending.chunk_count < 2
+            or pending.mid_speech
+            or "\n" in pending.text
+            # Count captured audio, not just time since the first ASR callback.
+            or len(pending.pcm) / 32 < self._sentence_max_wait_ms * 1.5
+            or not _ends_mid_sentence(pending.text)
+            or not self._buffers[direction].has_audio
+            or self._lane[direction].has_priority_work()
+            or self.inference.preview_overloaded(direction)
+            or getattr(self._asr_for(direction), "model_id", None) != SENSEVOICE
+        ):
+            return False
+        # This runs on the ASR worker. An additional preview must not compete
+        # with the whole pass or attach the next phrase to the old caption.
+        busy = self._lane[direction].busy
+        busy.set()
+        try:
+            text = self._whole_recognition(direction, pending)
+        finally:
+            busy.clear()
+        if self._stale_text(direction, pending.session):
+            return False
+        confirmed = bool(text and text.endswith(_TERMINAL_PUNCT) and not _ends_mid_sentence(text))
+        self.inference.boundary_check(direction, confirmed=confirmed)
+        return confirmed
+
+    def _whole_recognition(self, direction: Direction, pending: _PendingText) -> str | None:
+        # Cache even a rejected result for this exact pending buffer. Appending
+        # speech constructs a new _PendingText; polling cannot spin on the same PCM.
+        if pending.chunk_count <= 1 or "\n" in pending.text:
+            return None
+        if pending.whole_checked:
+            return pending.whole_text
+        with self.inference.acquire(direction, Stage.DECODE_WAIT, self._lane[direction].decode):
+            if self._stale_text(direction, pending.session):
+                return None
+            pending.whole_checked = True
+            with self.inference.measure(direction, Stage.WHOLE_ASR):
+                result = self._asr_for(direction).recognize(
+                    pending.pcm + _FINAL_ASR_SILENCE, language=pending.source_lang
+                )
+        if result and not self._stale_text(direction, pending.session):
+            # Keep the existing guard against erasing earlier words on a shorter pass.
+            provisional_len = sum(ch.isalnum() for ch in pending.text)
+            if sum(ch.isalnum() for ch in result) >= max(1, int(provisional_len * 0.85)):
+                pending.whole_text = result.strip()
+        return pending.whole_text
+
     def _translate_stable_text(self, direction: Direction, pending: _PendingText) -> None:
-        # A single chunk was already decoded as a whole utterance; a second pass
-        # over the same audio only adds one ASR run of latency before MT.
-        final_text = None
-        if pending.chunk_count > 1 and "\n" not in pending.text:
-            with self.inference.acquire(direction, Stage.DECODE_WAIT, self._lane[direction].decode):
-                if self._stale_text(direction, pending.session):
-                    return
-                with self.inference.measure(direction, Stage.WHOLE_ASR):
-                    final_text = self._asr_for(direction).recognize(
-                        pending.pcm + _FINAL_ASR_SILENCE,
-                        language=pending.source_lang,
-                    )
+        final_text = self._whole_recognition(direction, pending)
         if self._stale_text(direction, pending.session):
             return
-        if final_text:
-            final_text = final_text.strip()
-            provisional_len = len("".join(ch for ch in pending.text if ch.isalnum()))
-            final_len = len("".join(ch for ch in final_text if ch.isalnum()))
-            # A final pass can correct chunk-boundary words, but a much shorter
-            # result must not erase the beginning of the accumulated sentence.
-            if final_len >= max(1, int(provisional_len * 0.85)):
-                changed = final_text != pending.text
-                pending.text = final_text
-                if changed:
-                    self._callbacks.on_source_text(direction, final_text, False)
+        if final_text and final_text != pending.text:
+            pending.text = final_text
+            if not self._draft_blocked(direction):
+                self._publish_caption(direction, pending.session, pending.generation, final_text)
 
+        if pending.caption is not None:
+            pending.caption.submitted = time.monotonic()
+            if self._mt_worker is None:
+                pending.caption.dequeued = pending.caption.submitted
+        if self._mt_worker is not None:
+            self._submit_translation(direction, pending)
+            return
         # Never hold the shared translation backend during a second ASR pass.
         waiting = self._lane[direction].waiting_for_mt
         waiting.set()
@@ -1778,19 +2121,92 @@ class EconomyPipelineEngine:
         finally:
             waiting.clear()
 
-    def _translate_sentences(self, direction: Direction, pending: _PendingText) -> None:
+    def pending_translations(self, direction: Direction) -> int:
+        """Include the active translation and producers waiting for a free slot."""
+        with self._mt_counts_lock:
+            return self._mt_counts[direction]
+
+    def _track_translation(self, direction: Direction, delta: int) -> None:
+        lane = self._lane[direction]
+        with self._mt_counts_lock:
+            self._mt_counts[direction] += delta
+            if any(self._mt_counts[d] for d in lane.directions):
+                lane.waiting_for_mt.set()
+            else:
+                lane.waiting_for_mt.clear()
+
+    def _submit_translation(self, direction: Direction, pending: _PendingText) -> None:
+        job = _FinalTranslation(
+            direction, replace(pending, pcm=b"", whole_text=None), time.perf_counter_ns()
+        )
+        self._track_translation(direction, 1)
+        # Apply bounded backpressure to the recognition worker, never the GUI.
+        while not self._stale_text(direction, pending.session):
+            try:
+                self._mt_jobs.put(job, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        self._track_translation(direction, -1)
+
+    def _mt_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                job = self._mt_jobs.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            try:
+                self._run_translation(job)
+            except Exception as exc:
+                if not self._stop_event.is_set():
+                    self._rate_limited_error(f"经济模式翻译失败: {exc}")
+                    logger.exception("Final translation failed")
+            finally:
+                self._track_translation(job.direction, -1)
+                self._mt_jobs.task_done()
+
+    def _run_translation(self, job: _FinalTranslation) -> None:
+        direction, pending = job.direction, job.pending
+        if pending.caption is not None:
+            pending.caption.dequeued = time.monotonic()
+        self.inference.record_mt_queue(direction, job.queued_at)
+        while not self._stale_text(direction, pending.session):
+            if getattr(self._mt, "warming_up", False):
+                self._stop_event.wait(0.05)
+                continue
+            with self.inference.acquire(direction, Stage.FINAL_MT_WAIT, self._mt_lock):
+                if self._stale_text(direction, pending.session):
+                    return
+                remaining = self._translate_sentences(direction, pending)
+            if not remaining:
+                return
+            # A fallback started loading. Retry only untranslated sentences in
+            # this FIFO slot; the ASR worker alone owns _pending_text.
+            pending = replace(pending, text="\n".join(remaining), caption=None, last_pcm=None)
+            self._stop_event.wait(0.05)
+
+    def _translate_sentences(self, direction: Direction, pending: _PendingText) -> list[str] | None:
         # Each committed utterance is independent. Repeated calls, even exact
         # repeats, must reach MT and TTS. Only merge overlapping ASR chunks.
         sentences = split_sentences(pending.text, min_chars=self._sentence_min_chars)
         if not sentences:
-            self._callbacks.on_source_text(direction, "", True)
-            return
+            self._publish_caption(direction, pending.session, pending.generation, "", final=True)
+            return None
 
         any_ok = False
         for index, sentence in enumerate(sentences):
             if self._stale_text(direction, pending.session):
-                return
-            self._callbacks.on_source_text(direction, sentence, False)
+                return None
+            if pending.caption is not None and pending.caption.source is None:
+                pending.caption.source = time.monotonic()
+            source_at = (
+                pending.caption.source
+                if len(sentences) == 1 and pending.caption
+                else time.monotonic()
+            )
+            self._publish_caption(direction, pending.session, pending.generation, sentence)
+            if pending.caption is not None and pending.caption.translation is None:
+                pending.caption.first_mt_started = time.monotonic()
             t_mt = time.perf_counter()
             with self.inference.measure(direction, Stage.FINAL_MT):
                 translated = self._translate_sentence(
@@ -1801,17 +2217,21 @@ class EconomyPipelineEngine:
             mt_ms = (time.perf_counter() - t_mt) * 1000
             logger.info(f"[MT] 耗时={mt_ms:.0f}ms 字数={len(sentence)}")
             if self._stale_text(direction, pending.session):
-                return
+                return None
             if not translated:
                 if getattr(self._mt, "warming_up", False):
                     # MT began loading (e.g. switched to its fallback): keep the rest queued.
                     self._callbacks.on_status(_MT_LOADING_STATUS)
+                    if self._mt_worker is not None:
+                        return sentences[index:]
                     self._requeue_untranslated(direction, pending, sentences[index:])
-                    return
+                    return None
                 self._rate_limited_diag(
                     f"MT 无结果 字数={len(sentence)} {pending.source_lang}→{pending.target_lang}"
                 )
-                self._callbacks.on_source_text(direction, "", True)
+                self._publish_caption(
+                    direction, pending.session, pending.generation, "", final=True
+                )
                 continue
 
             if self._config.economy_mt_backend in ("nllb", "hymt"):
@@ -1835,14 +2255,25 @@ class EconomyPipelineEngine:
                 metrics.record_caption(
                     direction, pending.session, pending.caption, time.monotonic()
                 )
-            self._callbacks.on_translated_text(direction, translated, True)
+            self._publish_caption(
+                direction,
+                pending.session,
+                pending.generation,
+                sentence,
+                translated,
+                final=True,
+                source_at=source_at,
+            )
             if pending.play_voice and not self._stale_text(direction, pending.session):
                 for clause in _tts_clauses(ensure_terminal_punct(translated)):
-                    self._enqueue_tts(direction, clause, pending.target_lang, trace)
+                    self._enqueue_tts(
+                        direction, clause, pending.target_lang, trace, session=pending.session
+                    )
                     trace = None
 
         if not any_ok:
             self._rate_limited_warning("经济模式翻译失败（MT 无结果）")
+        return None
 
     def _translate_sentence(
         self, sentence: str, *, source_lang: str, target_lang: str
@@ -1873,6 +2304,39 @@ class EconomyPipelineEngine:
         if getattr(asr, "_failed", False):
             return "经济模式 ASR 不可用（见日志）"
         return None
+
+    def _recover_game_tail(self, job: _Job, asr: AsrBackend, text: str) -> str:
+        # Called under lane.decode, once per final job, never from the preview loop.
+        if (
+            job.direction != Direction.INBOUND
+            or job.source_lang != "en"
+            or not self._async_mt
+            or job.mid_speech
+            or job.direction in self._pending_text
+            or not isinstance(asr, SherpaOnnxAsr)
+            or asr.model_id != SENSEVOICE
+            or not _ends_mid_sentence(text)
+            or self._stale_text(job.direction, job.session)
+            or self.inference.preview_overloaded(job.direction)
+            or not self._lane[job.direction].jobs.empty()
+        ):
+            return text
+        prefix = text.casefold().rstrip("。！？.!?，, ").split()
+        if len(prefix) < 4:
+            return text
+        with self.inference.measure(job.direction, Stage.TAIL_RECHECK):
+            candidate = asr.recheck_quiet_tail(job.pcm)
+        if (
+            candidate
+            and candidate.endswith(_TERMINAL_PUNCT)
+            and not _ends_mid_sentence(candidate)
+            and candidate.casefold().split()[: len(prefix)] == prefix
+            and len(candidate.split()) > len(prefix)
+            and not self._stale_text(job.direction, job.session)
+        ):
+            self.inference.restored_tail(job.direction)
+            return candidate
+        return text
 
     def _process_job(self, job: _Job, *, retry: bool = False) -> None:
         if self._stale_text(job.direction, job.session):
@@ -1925,12 +2389,22 @@ class EconomyPipelineEngine:
             else:
                 record_asr = True
                 t_asr_s = time.perf_counter()
+                asr_started = time.monotonic()
                 with self.inference.measure(job.direction, Stage.FINAL_ASR):
                     text = asr.recognize(asr_pcm, language=job.source_lang)
+                asr_finished = time.monotonic()
                 t_asr = (time.perf_counter() - t_asr_s) * 1000.0
+                if job.caption is not None and text:
+                    if job.caption.asr_started is None:
+                        job.caption.asr_started = asr_started
+                    if job.caption.asr_finished is None:
+                        job.caption.asr_finished = asr_finished
+            if text and not overlap:
+                text = self._recover_game_tail(job, asr, text)
         if self._stale_text(job.direction, job.session):
             self._asr_audio_tail[job.direction] = b""
             return
+        text = (text or "").strip()
         if not text:
             unavailable = self._asr_unavailable_message(asr)
             if unavailable:
@@ -1940,11 +2414,8 @@ class EconomyPipelineEngine:
                 self._defer_asr_job(job, retry=retry)
                 self._rate_limited_diag("ASR 加载中，已保留音频等待识别")
             else:
+                self._withdraw_empty_preview(job)
                 self._rate_limited_diag(f"ASR 无结果 {job.direction.value} pcm_ms={pcm_ms:.0f}")
-            return
-        text = text.strip()
-        if not text:
-            self._rate_limited_diag(f"ASR 无结果 {job.direction.value} pcm_ms={pcm_ms:.0f}")
             return
 
         if record_asr and self._config.economy_asr_backend == "local":
@@ -1972,7 +2443,7 @@ class EconomyPipelineEngine:
                         job = replace(job, last_pcm=None, caption=None)
         if self._stale_text(job.direction, job.session):
             return
-        self._buffer_recognized_text(job, text)
+        self._buffer_recognized_text(job, text, overlap=bool(overlap))
         if job.end_turn and not getattr(self._mt, "warming_up", False):
             self._commit(job.direction, self._pending_text.pop(job.direction))
         total = (time.perf_counter() - t0) * 1000.0
@@ -2020,7 +2491,10 @@ class EconomyPipelineEngine:
                 while True:
                     lane.jobs.get_nowait()
                     lane.jobs.task_done()
+        if self._mt_worker is not None and self._mt_worker is not threading.current_thread():
+            self._mt_worker.join(timeout=max(0, deadline - time.monotonic()))
         self._preview_state.clear()
+        self._shown_preview.clear()
 
     def _stop_tts_worker(self) -> None:
         self._tts_stop_event.set()
@@ -2068,7 +2542,7 @@ class EconomyPipelineEngine:
         self._stop_worker()
         self._stop_tts_worker()
         threads = [t for lane in self._lanes for t in (lane.worker, lane.preview)]
-        threads.append(self._tts_worker)
+        threads.extend((self._mt_worker, self._tts_worker))
         running = [t for t in threads if t is not None and t.is_alive()]
         if running:
             # Native inference is not interruptible. Never unload a backend still in use.
@@ -2081,6 +2555,12 @@ class EconomyPipelineEngine:
     def _release_after(self, running: list[threading.Thread]) -> None:
         for thread in running:
             thread.join()
+        # Producers and the consumer are now stopped, even on a timed-out close.
+        with suppress(queue.Empty):
+            while True:
+                job = self._mt_jobs.get_nowait()
+                self._track_translation(job.direction, -1)
+                self._mt_jobs.task_done()
         self._deferred_asr_jobs.clear()
         self._pending_text.clear()
         self._stop_backends()

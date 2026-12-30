@@ -11,6 +11,8 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from dataclasses import field as data_field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, override
@@ -62,11 +64,13 @@ from src.audio.device_guard import (
     is_vb_cable_capture,
     is_vb_cable_input,
     is_virtual_or_loopback_input,
+    saved_device_index,
     shares_physical_output_path,
     shares_virtual_cable_path,
     validate_channel_devices,
     vb_cable_setup_hint,
 )
+from src.audio.portaudio import sounddevice
 from src.core.audio_capture import AudioCapture
 from src.core.audio_player import AudioPlayer
 from src.core.dota_coach import DEFAULT_COACH_URL, DotaCoachBridge
@@ -82,6 +86,7 @@ from src.core.music_share import (
 )
 from src.core.pipeline import TranslationPipeline
 from src.core.quick_setup import Endpoint, SetupChoices
+from src.core.settings import SettingEffect, config_changes, fields_with_effect
 from src.core.usage_tracker import UsageState, UsageTracker
 from src.core.volc_engine import VOLC_VOICE_OPTIONS
 from src.engines.pipeline.llm_mt import HYMT_MODELS, hymt_model
@@ -103,6 +108,7 @@ from src.gui.model_source_row import ModelSourceRow
 from src.gui.music_sidebar import MusicSidebarOverlay
 from src.gui.phrase_overlay import PhraseOverlay
 from src.gui.quick_setup import DeviceOptions, QuickSetupDialog
+from src.gui.setting_bindings import SettingBinding, read_fields, write_fields
 from src.gui.settings_dirty import wire_dirty_tracking
 from src.gui.styles import (
     get_stylesheet,
@@ -228,6 +234,41 @@ def _missing_runtime(name: str) -> str:
     return f"安装版未包含 {name}" if getattr(sys, "frozen", False) else f"未安装 {name}"
 
 
+@dataclass
+class _DeviceSnapshot:
+    inputs: list[dict[str, Any]] = data_field(default_factory=list)
+    outputs: list[dict[str, Any]] = data_field(default_factory=list)
+    extra: list[dict[str, Any]] = data_field(default_factory=list)
+    failed: bool = False
+
+    @classmethod
+    def scan(cls, *, rescan: bool) -> _DeviceSnapshot:
+        from src.audio.device_listing import rescan_portaudio
+        from src.audio.stream import list_audio_devices
+
+        result = cls()
+        if rescan and not rescan_portaudio():
+            result.failed = True
+        else:
+            try:
+                result.inputs = list(AudioCapture.list_input_devices())
+            except Exception as exc:
+                logger.warning(f"列举输入设备失败: {exc}")
+                result.failed = True
+        # Independent named sinks and loopbacks may still work without PortAudio.
+        try:
+            result.outputs = list(AudioPlayer.list_devices())
+        except Exception as exc:
+            logger.warning(f"列举输出设备失败: {exc}")
+            result.failed = True
+        try:
+            result.extra = list(list_audio_devices().get("input", []))
+        except Exception as exc:
+            logger.warning(f"补充音频设备失败: {exc}")
+            result.failed = True
+        return result
+
+
 class MainWindow(QMainWindow):
     """Control panel: config only; lyrics overlays carry live subtitles."""
 
@@ -320,6 +361,9 @@ class MainWindow(QMainWindow):
         self._channel_ops = ChannelOperations(self, self._refresh_channel_buttons, self._append_log)
         self._channel_busy = self._channel_ops.busy
         self._closing = False
+        self._devices = _DeviceSnapshot()
+        self._scanning_devices = False
+        self._first_setup_pending = False
         self._setup_dialog: QuickSetupDialog | None = None
         self._pending_setup: Future[str] | None = None
         self._error_box: QMessageBox | None = None
@@ -349,6 +393,7 @@ class MainWindow(QMainWindow):
         self._wheel_filter = _WheelBlockFilter(self)
 
         self._setup_ui()
+        self._setting_bindings = self._build_setting_bindings()
         app = QApplication.instance()
         if app is not None:
             app.installEventFilter(self._wheel_filter)
@@ -369,6 +414,7 @@ class MainWindow(QMainWindow):
         self._dirty_timer.timeout.connect(self._update_save_button)
         self._dirty_timer.timeout.connect(self._poll_local_runtime)
         self._dirty_timer.start()
+        self._scan_devices(rescan=False)
         if getattr(self, "_config_load_error", ""):
             message = f"配置文件无法读取，本次使用离线模式和默认设置：{self._config_load_error}"
             self._append_log(message)
@@ -416,7 +462,6 @@ class MainWindow(QMainWindow):
         root.addLayout(main, 1)
         self._show_page(0)
 
-        self._populate_devices()
         self._spn_font.valueChanged.connect(self._on_look_changed)
         self._spn_opacity.valueChanged.connect(self._on_look_changed)
         self._spn_history.valueChanged.connect(self._on_look_changed)
@@ -1492,9 +1537,14 @@ class MainWindow(QMainWindow):
 
         self._cmb_vad_sens = QComboBox()
         self._prep_combo(self._cmb_vad_sens)
-        self._cmb_vad_sens.addItem("宽松", "low")
-        self._cmb_vad_sens.addItem("标准", "medium")
-        self._cmb_vad_sens.addItem("严格", "high")
+        self._cmb_game_vad_sens = QComboBox()
+        self._prep_combo(self._cmb_game_vad_sens)
+        self._cmb_game_vad_sens.setAccessibleName("游戏声灵敏度")
+        self._cmb_game_vad_sens.addItem("跟随麦克风", "")
+        for combo in (self._cmb_vad_sens, self._cmb_game_vad_sens):
+            combo.addItem("宽松", "low")
+            combo.addItem("标准", "medium")
+            combo.addItem("严格", "high")
         self._cmb_vad_sens.setToolTip(
             "宽松：小声也送（易漏噪）\n标准：推荐（麦克风）\n严格：只送明显人声"
         )
@@ -1504,9 +1554,20 @@ class MainWindow(QMainWindow):
         self._cmb_vad_backend.addItem("仅 Silero", "silero")
         self._cmb_vad_backend.addItem("仅电平", "rms")
         self._cmb_vad_backend.setToolTip("自动：优先 Silero ONNX，不可用时回退电平 VAD。")
-        row = self._form_row(layout, "VAD 灵敏度", self._cmb_vad_sens)
-        row.addWidget(self._field_label("后端"))
+        row = self._form_row(layout, "麦克风灵敏度", self._cmb_vad_sens)
+        row.addWidget(self._field_label("检测后端"))
         row.addWidget(self._cmb_vad_backend, 1)
+        self._spn_game_preroll = QSpinBox()
+        self._spn_game_preroll.setAccessibleName("游戏声预留音频（毫秒）")
+        self._spn_game_preroll.setRange(-1, 2000)
+        self._spn_game_preroll.setSpecialValueText("自动")
+        self._spn_game_preroll.setSuffix(" ms")
+        self._spn_game_preroll.setToolTip("检测到人声时，补回开口前的游戏音频。")
+        row = self._form_row(layout, "游戏声灵敏度", self._cmb_game_vad_sens)
+        row.addWidget(self._field_label("预留音频"))
+        row.addWidget(self._spn_game_preroll, 1)
+        for control in (self._cmb_game_vad_sens, self._spn_game_preroll):
+            self._chk_vad_game.toggled.connect(control.setEnabled)
 
         layout = self._settings_card(page, "记录与词表")
         self._chk_transcript_logging = QCheckBox("将翻译记录保存在本机")
@@ -1908,7 +1969,6 @@ class MainWindow(QMainWindow):
         self._cmb_tts_device = self._task_device_combos["tts"]
         layout.addLayout(task_row)
         self._profile_llama = _module_available("llama_cpp")
-        self._profile_qwen = not qwen_problem
         self._profile_ram: float | None = None
         with contextlib.suppress(ImportError, OSError):
             import psutil
@@ -1945,7 +2005,6 @@ class MainWindow(QMainWindow):
             mic=str(self._cmb_mic_source.currentData()) if mic else None,
             offline=offline.enabled() or self._chk_offline.isChecked(),
             llama=self._profile_llama,
-            qwen=self._profile_qwen,
             ram_gib=self._profile_ram,
             device_problem="未检测到 GPU"
             if needs_gpu and self._cmb_device_pref.findData("cuda") < 0
@@ -2270,7 +2329,7 @@ class MainWindow(QMainWindow):
         self._economy_rows.setVisible(eco)
         notes = []
         if self._chk_offline.isChecked():
-            notes.append("离线需本地识别和 NLLB，朗读需 Kokoro 或 MeloTTS。请提前准备模型。")
+            notes.append("离线需本地识别和 NLLB 或 Hy-MT，朗读需 Kokoro 或 MeloTTS。")
         elif offline.enabled():
             notes.append("保存并重启后才可联网。")
         if not offline.enabled():
@@ -2483,28 +2542,16 @@ class MainWindow(QMainWindow):
         return "voicemeeter in " in t
 
     def _populate_devices(self) -> None:
-        from src.gui.device_labels import format_device_label, role_default_label, role_hint
+        from src.gui.device_labels import (
+            distinguish_labels,
+            format_device_label,
+            role_default_label,
+            role_hint,
+        )
 
-        try:
-            inputs = AudioCapture.list_input_devices()
-        except Exception as exc:
-            logger.warning(f"列举输入设备失败: {exc}")
-            inputs = []
-        try:
-            outputs = AudioPlayer.list_devices()
-        except Exception as exc:
-            logger.warning(f"列举输出设备失败: {exc}")
-            outputs = []
-
-        # Soundcard / WASAPI-process-exclude 等附加设备（Loopback 捕获用）
-        extra_capture: list[dict[str, Any]] = []
-        try:
-            from src.audio.stream import list_audio_devices
-
-            devices = list_audio_devices()
-            extra_capture = list(devices.get("input", []))
-        except Exception as exc:
-            logger.debug(f"补充音频设备失败: {exc}")
+        inputs = self._devices.inputs
+        outputs = self._devices.outputs
+        extra_capture = self._devices.extra
 
         # ---- 我的麦克风：真实输入，排除纯回采 / 虚拟回环 ----
         self._cmb_input.clear()
@@ -2530,14 +2577,14 @@ class MainWindow(QMainWindow):
         seen_out: set[Any] = set()
         preferred_out: list[tuple[Any, str]] = []
         other_out: list[tuple[Any, str]] = []
-        out_names: dict[str, str] = {}
+        out_names: dict[int | str, str] = {}
         for dev in outputs:
             idx = dev["index"]
             if idx in seen_out:
                 continue
             seen_out.add(idx)
             name = str(dev["name"])
-            out_names[str(idx)] = name
+            out_names[idx] = name
             if (
                 idx is not None
                 and not is_vb_cable_input(name, idx)
@@ -2550,7 +2597,7 @@ class MainWindow(QMainWindow):
             else:
                 other_out.append((idx, label))
         for idx, label in preferred_out + other_out:
-            self._add_device_item(self._cmb_output, label, idx, out_names.get(str(idx), ""))
+            self._add_device_item(self._cmb_output, label, idx, out_names.get(idx, ""))
         self._cmb_output.setToolTip(
             role_hint("output")
             + "\n队友听翻译：选 CABLE Input 或 Voicemeeter Input（需安装虚拟声卡）"
@@ -2561,7 +2608,7 @@ class MainWindow(QMainWindow):
         preferred: list[tuple[Any, str]] = []
         vb_loop: list[tuple[Any, str]] = []
         others: list[tuple[Any, str]] = []
-        lb_names: dict[str, str] = {}
+        lb_names: dict[int | str, str] = {}
         seen_lb: set[Any] = set()
         advanced = bool(getattr(self, "_chk_advanced", None) and self._chk_advanced.isChecked())
 
@@ -2570,7 +2617,7 @@ class MainWindow(QMainWindow):
             idx = dev.get("id")
             name = str(dev.get("name", ""))
             # 额外列表里可能有重复的输入设备；额外设备主要贡献是 wasapi_* 的 id
-            if idx in seen_lb:
+            if not isinstance(idx, (int, str)) or idx in seen_lb:
                 continue
             # sounddevice 查出来的数字设备重复
             if (
@@ -2580,7 +2627,7 @@ class MainWindow(QMainWindow):
             ):
                 continue
             seen_lb.add(idx)
-            lb_names[str(idx)] = name
+            lb_names[idx] = name
             label = format_device_label("loopback", name, idx)
             if is_vb_cable_capture(name, idx) or is_vb_cable_input(name, idx):
                 vb_loop.append((idx, label))
@@ -2600,7 +2647,7 @@ class MainWindow(QMainWindow):
             if idx in seen_lb:
                 continue
             seen_lb.add(idx)
-            lb_names[str(idx)] = name
+            lb_names[idx] = name
             label = format_device_label("loopback", name, idx)
             if is_vb_cable_capture(name, idx) or is_vb_cable_input(name, idx):
                 vb_loop.append((idx, label))
@@ -2614,11 +2661,31 @@ class MainWindow(QMainWindow):
             for idx, label in vb_loop
             if advanced
             or str(idx) == saved_lb[0]
-            or (saved_lb[1] and lb_names.get(str(idx)) == saved_lb[1])
+            or (saved_lb[1] and lb_names.get(idx) == saved_lb[1])
         ]
         for idx, label in preferred + others + shown_vb:
-            self._add_device_item(self._cmb_loopback, label, idx, lb_names.get(str(idx), ""))
+            self._add_device_item(self._cmb_loopback, label, idx, lb_names.get(idx, ""))
         self._cmb_loopback.setToolTip(role_hint("loopback"))
+
+        for combo in (self._cmb_input, self._cmb_output, self._cmb_monitor, self._cmb_loopback):
+            labels = [(combo.itemData(i), combo.itemText(i)) for i in range(1, combo.count())]
+            for i, label in enumerate(distinguish_labels(labels), start=1):
+                combo.setItemText(i, label)
+
+        if self._devices.failed or not (inputs or outputs or extra_capture):
+            # A named Pulse sink can work without a PortAudio default device.
+            for combo, label, available in (
+                (self._cmb_input, "默认麦克风不可用", bool(inputs)),
+                (
+                    self._cmb_output,
+                    "默认播放设备不可用",
+                    any(isinstance(d["index"], int) for d in outputs),
+                ),
+                (self._cmb_loopback, "系统声音不可用", bool(preferred)),
+            ):
+                if not available:
+                    combo.setItemText(0, label)
+                    combo.setItemData(0, True, self._DEVICE_MISSING_ROLE)
 
         # 未配置过捕获源时：自动选系统 Loopback（避开虚拟线）
         if self._config.loopback_device is None:
@@ -2647,27 +2714,23 @@ class MainWindow(QMainWindow):
         combo.setItemData(combo.count() - 1, name, self._DEVICE_NAME_ROLE)
 
     def _select_device(self, combo: QComboBox, idx: Any, name: str) -> None:
-        """Pick the saved device by name first; keep a placeholder if it is unplugged."""
+        """Restore a confirmed endpoint or retain the original setting as unavailable."""
+        for i in reversed(range(1, combo.count())):
+            if combo.itemData(i, self._DEVICE_MISSING_ROLE):
+                combo.removeItem(i)
         if idx is None and not name:
             combo.setCurrentIndex(0)
             return
-        if name:
-            # One endpoint can be listed by several sources under the same name.
-            same_name = [
-                i for i in range(combo.count()) if combo.itemData(i, self._DEVICE_NAME_ROLE) == name
-            ]
-            exact = [i for i in same_name if str(combo.itemData(i)) == str(idx)]
-            if exact or same_name:
-                combo.setCurrentIndex((exact or same_name)[0])
-                return
-        for i in range(combo.count()):
-            if str(combo.itemData(i)) == str(idx):
-                item_name = combo.itemData(i, self._DEVICE_NAME_ROLE) or ""
-                if not name or item_name == name:
-                    combo.setCurrentIndex(i)
-                    return
-        # Saved device is not connected: keep the setting instead of silently erasing it.
-        combo.addItem(f"⚠ 未连接：{name or idx}", idx)
+        choices = [
+            (combo.itemData(i), combo.itemData(i, self._DEVICE_NAME_ROLE) or "")
+            for i in range(1, combo.count())
+        ]
+        selected = saved_device_index(choices, idx, name)
+        if selected is not None:
+            combo.setCurrentIndex(selected + 1)
+            return
+        reason = "需重选" if name and any(label == name for _, label in choices) else "未连接"
+        combo.addItem(f"⚠ {reason}：{name or idx}", idx)
         last = combo.count() - 1
         combo.setItemData(last, name, self._DEVICE_NAME_ROLE)
         combo.setItemData(last, True, self._DEVICE_MISSING_ROLE)
@@ -2677,6 +2740,119 @@ class MainWindow(QMainWindow):
         if combo.currentData() is None:
             return ""
         return str(combo.currentData(self._DEVICE_NAME_ROLE) or "")
+
+    @staticmethod
+    def _write_bound_value(widget: QWidget, setter: Callable[[Any], None], value: Any) -> None:
+        """Set a bound control without turning config loading into user input."""
+        previous = widget.blockSignals(True)
+        try:
+            setter(value)
+        finally:
+            widget.blockSignals(previous)
+
+    def _build_setting_bindings(self) -> dict[str, tuple[SettingBinding, ...]]:
+        """Declare the first explicit UI/config mappings.
+
+        These groups cover controls with stable, user-facing semantics.  More
+        complex editors (models, credentials, phrases, and colors) stay on their
+        existing specialized paths until they can be migrated without losing
+        draft or device-rebinding behavior.
+        """
+
+        def control(
+            field: str,
+            widget: QWidget,
+            read: Callable[[], Any],
+            setter: Callable[[Any], None],
+        ) -> SettingBinding:
+            def write(value: Any) -> None:
+                self._write_bound_value(widget, setter, value)
+
+            return SettingBinding(field=field, read=read, write=write)
+
+        def combo(field: str, widget: QComboBox, default: str = "") -> SettingBinding:
+            def read() -> Any:
+                return widget.currentData() or default
+
+            def write(value: Any) -> None:
+                self._select_combo_data(widget, value)
+
+            return control(field, widget, read, write)
+
+        def device(field: str, widget: QComboBox) -> tuple[SettingBinding, SettingBinding]:
+            def write_device(value: Any) -> None:
+                self._select_device(widget, value, getattr(self._config, f"{field}_name", ""))
+
+            def read_name() -> Any:
+                return self._combo_device_name(widget)
+
+            return (
+                control(field, widget, widget.currentData, write_device),
+                # A device name is derived from the selected item.  It is read
+                # explicitly for persistence, but has no standalone UI writer.
+                SettingBinding(field=f"{field}_name", read=read_name, write=lambda _value: None),
+            )
+
+        subtitle = (
+            control(
+                "subtitle_font_size",
+                self._spn_font,
+                self._spn_font.value,
+                self._spn_font.setValue,
+            ),
+            control(
+                "subtitle_opacity",
+                self._spn_opacity,
+                self._overlay_opacity,
+                lambda value: self._spn_opacity.setValue(round(float(value) * 100)),
+            ),
+            combo("subtitle_font_family", self._cmb_subtitle_font),
+            control(
+                "subtitle_follow_theme",
+                self._chk_subtitle_follow_theme,
+                self._chk_subtitle_follow_theme.isChecked,
+                self._chk_subtitle_follow_theme.setChecked,
+            ),
+            control(
+                "subtitle_history_lines",
+                self._spn_history,
+                self._spn_history.value,
+                self._spn_history.setValue,
+            ),
+            control(
+                "show_original_in_overlay",
+                self._chk_show_original,
+                self._chk_show_original.isChecked,
+                self._chk_show_original.setChecked,
+            ),
+            control(
+                "subtitle_merged",
+                self._chk_subtitle_merged,
+                self._chk_subtitle_merged.isChecked,
+                self._chk_subtitle_merged.setChecked,
+            ),
+            control(
+                "subtitle_auto_hide",
+                self._chk_subtitle_auto_hide,
+                self._chk_subtitle_auto_hide.isChecked,
+                self._chk_subtitle_auto_hide.setChecked,
+            ),
+            control(
+                "theme_mode",
+                self._cmb_theme,
+                lambda: normalize_theme_key(self._cmb_theme.currentData()),
+                lambda value: self._select_combo_data(self._cmb_theme, normalize_theme_key(value)),
+            ),
+        )
+
+        audio = (
+            *device("input_device", self._cmb_input),
+            *device("output_device", self._cmb_output),
+            *device("monitor_device", self._cmb_monitor),
+            *device("loopback_device", self._cmb_loopback),
+        )
+        translation = (combo("translation_mode", self._cmb_translation_mode, "volc"),)
+        return {"subtitle": subtitle, "audio": audio, "translation": translation}
 
     def _sync_application_mode(self) -> None:
         selected = self._cmb_capture_backend.currentData() == "application"
@@ -2724,7 +2900,8 @@ class MainWindow(QMainWindow):
         if channel == "mic" and self._config.monitor_device is not None:
             combos.append(self._cmb_monitor)
         return [
-            self._combo_device_name(c) or str(c.currentData())
+            self._combo_device_name(c)
+            or (c.currentText() if c.currentData() is None else str(c.currentData()))
             for c in combos
             if c.currentData(self._DEVICE_MISSING_ROLE)
         ]
@@ -2894,23 +3071,12 @@ class MainWindow(QMainWindow):
         self._edt_mic_hold.set_combo(cfg.mic_hold_key)
         self._chk_play_mic.setChecked(cfg.play_mic_voice)
         self._chk_play_game.setChecked(cfg.play_game_voice)
-        self._spn_font.setValue(cfg.subtitle_font_size)
-        self._spn_opacity.setValue(round(cfg.subtitle_opacity * 100))
         self._subtitle_text_color = getattr(cfg, "subtitle_text_color", "#FFFFFF") or "#FFFFFF"
         self._subtitle_bg_color = getattr(cfg, "subtitle_bg_color", "#141418") or "#141418"
-        self._chk_subtitle_follow_theme.blockSignals(True)
-        self._chk_subtitle_follow_theme.setChecked(cfg.subtitle_follow_theme)
-        self._chk_subtitle_follow_theme.blockSignals(False)
+        write_fields(self._setting_bindings["subtitle"], cfg)
+        write_fields(self._setting_bindings["translation"], cfg)
+        self._sync_show_toggles()
         self._apply_theme()
-        self._select_combo_data(
-            self._cmb_subtitle_font, getattr(cfg, "subtitle_font_family", "") or ""
-        )
-        self._cmb_translation_mode.blockSignals(True)
-        self._select_combo_data(
-            self._cmb_translation_mode,
-            getattr(cfg, "translation_mode", "volc") or "volc",
-        )
-        self._cmb_translation_mode.blockSignals(False)
         self._txt_volc_key.setText(cfg.volc_api_key)
         if hasattr(self, "_txt_dashscope_key"):
             self._txt_dashscope_key.setText(getattr(cfg, "economy_dashscope_api_key", "") or "")
@@ -2972,6 +3138,10 @@ class MainWindow(QMainWindow):
         self._select_combo_data(
             self._cmb_vad_backend, getattr(cfg, "vad_backend", "auto") or "auto"
         )
+        self._select_combo_data(self._cmb_game_vad_sens, cfg.vad_game_sensitivity or "")
+        self._spn_game_preroll.setValue(
+            -1 if cfg.vad_game_preroll_ms is None else cfg.vad_game_preroll_ms
+        )
         self._vad_open_ms = int(cfg.vad_open_ms)
         self._vad_hangover_ms = int(cfg.vad_hangover_ms)
         self._cmb_quality.blockSignals(True)
@@ -2995,24 +3165,15 @@ class MainWindow(QMainWindow):
         )
         self._set_voice_value(self._cmb_volc_voice, getattr(cfg, "volc_speaker_id", "") or "")
         self._spn_speech_rate.setValue(int(getattr(cfg, "volc_speech_rate", 0) or 0))
-        self._spn_history.setValue(cfg.subtitle_history_lines)
         self._chk_transcript_logging.setChecked(cfg.transcript_logging_enabled)
         self._spn_transcript_retention.setValue(cfg.transcript_retention_days)
-        self._chk_show_original.setChecked(cfg.show_original_in_overlay)
-        self._chk_subtitle_auto_hide.setChecked(bool(cfg.subtitle_auto_hide))
-        self._chk_subtitle_merged.blockSignals(True)
-        self._chk_subtitle_merged.setChecked(bool(cfg.subtitle_merged))
-        self._chk_subtitle_merged.blockSignals(False)
         self._chk_advanced.blockSignals(True)
         self._chk_advanced.setChecked(bool(getattr(cfg, "show_advanced_devices", False)))
         self._chk_advanced.blockSignals(False)
         # The setup dialog already uses the current list. Do not rescan on commit.
         if refresh_devices:
             self._populate_devices()
-        self._select_device(self._cmb_input, cfg.input_device, cfg.input_device_name)
-        self._select_device(self._cmb_output, cfg.output_device, cfg.output_device_name)
-        self._select_device(self._cmb_monitor, cfg.monitor_device, cfg.monitor_device_name)
-        self._select_device(self._cmb_loopback, cfg.loopback_device, cfg.loopback_device_name)
+        write_fields(self._setting_bindings["audio"], cfg)
         self._rebind_devices_by_name()
         self._apply_advanced_visibility()
         self._corpus_hotwords = list(getattr(cfg, "hotwords", None) or [])
@@ -3062,12 +3223,16 @@ class MainWindow(QMainWindow):
             idx, name = combo.currentData(), self._combo_device_name(combo)
             saved_idx = getattr(self._config, field)
             saved_name = getattr(self._config, f"{field}_name")
-            name_count = sum(
-                1 for i in range(combo.count()) if combo.itemData(i, self._DEVICE_NAME_ROLE) == name
-            )
-            if saved_name and name == saved_name and name_count == 1 and str(idx) != str(saved_idx):
+            choices = [
+                (combo.itemData(i), combo.itemData(i, self._DEVICE_NAME_ROLE) or "")
+                for i in range(1, combo.count())
+            ]
+            selected = saved_device_index(choices, saved_idx, saved_name)
+            if selected is None or selected + 1 != combo.currentIndex():
+                continue  # An unsaved selection is not a device renumbering.
+            if idx != saved_idx:
                 update[field] = idx  # same device, new index after a replug
-            elif not saved_name and saved_idx is not None and str(idx) == str(saved_idx) and name:
+            elif not saved_name and name:
                 update[f"{field}_name"] = name  # config from before names were stored
         if not update:
             return
@@ -3077,15 +3242,12 @@ class MainWindow(QMainWindow):
             self._append_log("音频设备编号已变化，已按设备名重新匹配")
             self._persist_config()
 
-    def _config_snapshot(self, cfg: AppConfigModel) -> dict[str, Any]:
-        return cfg.model_dump(mode="json")
-
     def _is_dirty(self) -> bool:
         try:
             draft = self._collect_config_from_ui()
         except Exception:
             return True
-        return self._config_snapshot(draft) != self._config_snapshot(self._config)
+        return bool(config_changes(self._config, draft))
 
     def _update_save_button(self) -> None:
         btn = getattr(self, "_btn_save", None)
@@ -3096,17 +3258,22 @@ class MainWindow(QMainWindow):
         btn.setEnabled(dirty)
         btn.setToolTip("通道设置在下次启动时生效" if dirty else "没有未保存的修改")
 
-    def _commit_from_ui(self, *, persist: bool = True, apply: bool = True) -> bool:
-        """UI draft → self._config (+ disk); ``apply`` puts the saved settings into effect."""
+    def _commit_config(
+        self,
+        updated: AppConfigModel,
+        *,
+        persist: bool = True,
+        apply: bool = True,
+        show_error: bool = True,
+        raise_errors: bool = False,
+    ) -> bool:
+        """Commit one config through the common validation, save and apply path."""
         previous = self._config
         try:
-            updated = self._collect_config_from_ui()
-            if self._model_actions.busy and (
-                updated.model_dir != previous.model_dir
-                or updated.model_mirror != previous.model_mirror
-            ):
+            changes = config_changes(previous, updated)
+            if self._model_actions.busy and changes.has("model_dir", "model_mirror"):
                 raise ValueError("请先完成或取消下载，再更改模型目录或下载源")
-            if updated.model_dir != previous.model_dir:
+            if changes.has("model_dir"):
                 check_model_dir(updated.model_dir)
             if persist:
                 cleared = {
@@ -3124,70 +3291,52 @@ class MainWindow(QMainWindow):
             return True
         except Exception as exc:
             self._config = previous
-            QMessageBox.critical(self, "保存失败", str(exc))
+            if raise_errors:
+                raise
+            if show_error:
+                QMessageBox.critical(self, "保存失败", str(exc))
+            else:
+                logger.warning(f"保存配置失败: {exc}")
             return False
 
-    _ENGINE_RELOAD_FIELDS = frozenset(
-        {
-            "economy_nllb_model",
-            "economy_hymt_model",
-            "economy_asr_backend",
-            "economy_mt_backend",
-            "economy_tts_backend",
-            "economy_asr_device",
-            "economy_mt_device",
-            "economy_tts_device",
-            "source_language",
-            "target_language",
-            "economy_asr_mic_model",
-            "economy_asr_game_model",
-            "device_preference",
-            "model_dir",
-        }
-    )
-    _OVERLAY_LOOK_FIELDS = frozenset(
-        {
-            "subtitle_font_size",
-            "subtitle_opacity",
-            "subtitle_text_color",
-            "subtitle_bg_color",
-            "subtitle_follow_theme",
-            "subtitle_font_family",
-            "subtitle_history_lines",
-            "show_original_in_overlay",
-            "subtitle_auto_hide",
-        }
-    )
+    def _commit_from_ui(self, *, persist: bool = True, apply: bool = True) -> bool:
+        """Collect the UI draft, then use the common save/apply lifecycle."""
+        try:
+            updated = self._collect_config_from_ui()
+        except Exception as exc:
+            QMessageBox.critical(self, "保存失败", str(exc))
+            return False
+        return self._commit_config(updated, persist=persist, apply=apply)
+
+    # Runtime effects are declared centrally in ``src.core.settings``.  Keep
+    # these aliases local only to make the existing apply branches readable.
+    _LIVE_FIELDS = fields_with_effect(SettingEffect.APPLY_LIVE)
+    _MIC_RECONFIGURE_FIELDS = fields_with_effect(SettingEffect.RECONFIGURE_MIC)
+    _TRANSLATION_MODE_FIELDS = fields_with_effect(SettingEffect.SWITCH_TRANSLATION_MODE)
+    _ENGINE_RELOAD_FIELDS = fields_with_effect(SettingEffect.RESTART_CHANNEL)
+    _OVERLAY_LOOK_FIELDS = fields_with_effect(SettingEffect.APPLY_OVERLAY_LOOK)
+    _OVERLAY_REOPEN_FIELDS = fields_with_effect(SettingEffect.REOPEN_OVERLAY)
+    _THEME_FIELDS = fields_with_effect(SettingEffect.APPLY_THEME)
+    _HOTKEY_FIELDS = fields_with_effect(SettingEffect.RELOAD_HOTKEYS)
+    _MUSIC_FIELDS = fields_with_effect(SettingEffect.RECONFIGURE_MUSIC)
+    _MODEL_STORAGE_FIELDS = fields_with_effect(SettingEffect.REFRESH_MODEL_STORAGE)
+    _PHRASE_FIELDS = fields_with_effect(SettingEffect.SYNC_PHRASES)
 
     def _apply_saved_changes(self, previous: AppConfigModel) -> None:
         """Put every setting that changed on save into effect."""
         cfg = self._config
-        changed = {
-            name for name in type(cfg).model_fields if getattr(previous, name) != getattr(cfg, name)
-        }
-        if self._pipeline and "transcript_logging_enabled" in changed:
+        changes = config_changes(previous, cfg)
+        changed = changes.fields
+        if self._pipeline and changed & self._LIVE_FIELDS:
             self._pipeline.set_transcript_logging(cfg.transcript_logging_enabled)
-        if self._mic_control and changed & {
-            "input_device",
-            "input_device_name",
-            "output_device",
-            "output_device_name",
-            "monitor_device",
-            "monitor_device_name",
-            "mic_mode",
-            "mic_hold_key",
-            "play_mic_voice",
-            "hotkeys",
-            "music_hold_key",
-            "music_play_mode",
-        }:
+        if self._mic_control and changed & self._MIC_RECONFIGURE_FIELDS:
             self._mute_mic()
             self._append_log("麦克风路由或快捷键已更改，请重新开启麦克风。")
-        if "theme_mode" in changed:
+        if changed & self._THEME_FIELDS:
             self._theme = cfg.theme_mode
             self._apply_theme()
             self._append_log(f"主题已切换为「{self._cmb_theme.currentText()}」")
-        if changed & {"model_dir", "model_mirror"}:
+        if changed & self._MODEL_STORAGE_FIELDS:
             apply_model_storage(self._config)
             self._refresh_model_sources()
         if "model_dir" in changed:
@@ -3198,7 +3347,7 @@ class MainWindow(QMainWindow):
                 "已下载的模型不会自动搬过去，可把旧目录内容复制过来以免重新下载"
             )
         engine = {name: getattr(cfg, name) for name in changed & self._ENGINE_RELOAD_FIELDS}
-        if "translation_mode" in changed:
+        if changed & self._TRANSLATION_MODE_FIELDS:
             self._refresh_usage_chip(self._usage_tracker.state)
             self._apply_translation_mode({**engine, "translation_mode": cfg.translation_mode})
         elif engine:
@@ -3211,18 +3360,18 @@ class MainWindow(QMainWindow):
             self._append_log(msg)
             if stopped:
                 show_toast("通道已停止，请重新开启")
-        if "subtitle_merged" in changed:
+        if changed & self._OVERLAY_REOPEN_FIELDS:
             self._sync_show_toggles()
             self._reopen_overlays()
         elif changed & self._OVERLAY_LOOK_FIELDS:
             self._apply_overlay_look()
-        if "hotkeys" in changed:
+        if changed & self._HOTKEY_FIELDS:
             self._apply_hotkeys()
             if self._phrase_overlay is not None:
                 self._phrase_overlay.set_hotkeys(self._phrase_hotkey_labels())
-        if changed & {"music_play_mode", "music_hold_key", "music_hold_delay_ms"}:
+        if changed & self._MUSIC_FIELDS:
             self._apply_music_hold()
-        if changed & {"quick_phrases", "source_language", "target_language"}:
+        if changed & self._PHRASE_FIELDS:
             self._sync_phrase_overlay()
             self._refresh_phrase_target()
 
@@ -3285,16 +3434,19 @@ class MainWindow(QMainWindow):
         # Merge into the complete loaded model. Engine-only/new settings that do
         # not have controls on this screen must not reset when the user saves an
         # unrelated UI option.
+        bound_updates = {
+            **read_fields(self._setting_bindings["subtitle"]),
+            **read_fields(self._setting_bindings["audio"]),
+            **read_fields(self._setting_bindings["translation"]),
+            # Color pickers keep their own explicit draft state.
+            "subtitle_text_color": self._subtitle_text_color,
+            "subtitle_bg_color": self._subtitle_bg_color,
+        }
         return merge_config_updates(
             self._config,
+            **bound_updates,
             source_language=self._cmb_mic_source.currentData(),
             target_language=self._cmb_mic_target.currentData(),
-            subtitle_font_size=self._spn_font.value(),
-            subtitle_opacity=self._overlay_opacity(),
-            subtitle_text_color=self._subtitle_text_color,
-            subtitle_bg_color=self._subtitle_bg_color,
-            subtitle_follow_theme=self._chk_subtitle_follow_theme.isChecked(),
-            subtitle_font_family=self._cmb_subtitle_font.currentData() or "",
             log_dir=self._config.log_dir,
             debug_mode=self._config.debug_mode,
             offline_on_start=self._chk_offline.isChecked(),
@@ -3306,16 +3458,7 @@ class MainWindow(QMainWindow):
             play_mic_voice=self._chk_play_mic.isChecked(),
             mic_mode=self._cmb_mic_mode.currentData(),
             mic_hold_key=self._edt_mic_hold.combo(),
-            monitor_device=self._cmb_monitor.currentData(),
-            monitor_device_name=self._combo_device_name(self._cmb_monitor),
             play_game_voice=self._chk_play_game.isChecked(),
-            input_device=self._cmb_input.currentData(),
-            output_device=self._cmb_output.currentData(),
-            loopback_device=self._cmb_loopback.currentData(),
-            input_device_name=self._combo_device_name(self._cmb_input),
-            output_device_name=self._combo_device_name(self._cmb_output),
-            loopback_device_name=self._combo_device_name(self._cmb_loopback),
-            translation_mode=self._cmb_translation_mode.currentData() or "volc",
             volc_api_key=self._txt_volc_key.text().strip(),
             economy_dashscope_api_key=(
                 self._txt_dashscope_key.text().strip()
@@ -3382,14 +3525,9 @@ class MainWindow(QMainWindow):
             volc_console_app_id=self._txt_volc_console_app.text().strip(),
             hotwords=list(getattr(self, "_corpus_hotwords", None) or []),
             glossary=dict(getattr(self, "_corpus_glossary", None) or {}),
-            subtitle_history_lines=self._spn_history.value(),
             transcript_logging_enabled=self._chk_transcript_logging.isChecked(),
             transcript_retention_days=self._spn_transcript_retention.value(),
-            show_original_in_overlay=self._chk_show_original.isChecked(),
-            subtitle_merged=self._chk_subtitle_merged.isChecked(),
-            subtitle_auto_hide=self._chk_subtitle_auto_hide.isChecked(),
             overlay_locked=self._config.overlay_locked,
-            theme_mode=normalize_theme_key(self._cmb_theme.currentData()),
             hotkeys=self._hotkeys_draft or self._config.hotkeys,
             quick_phrases=(
                 self._phrase_panel.settings.model_copy(deep=True)
@@ -3402,6 +3540,10 @@ class MainWindow(QMainWindow):
             show_advanced_devices=self._chk_advanced.isChecked(),
             vad_enabled=self._chk_vad.isChecked(),
             vad_game_enabled=self._chk_vad_game.isChecked(),
+            vad_game_sensitivity=self._cmb_game_vad_sens.currentData() or None,
+            vad_game_preroll_ms=(
+                None if self._spn_game_preroll.value() < 0 else self._spn_game_preroll.value()
+            ),
             aec_enabled=self._chk_aec.isChecked(),
             vad_backend=self._cmb_vad_backend.currentData() or "auto",
             vad_sensitivity=self._cmb_vad_sens.currentData() or "medium",
@@ -3529,6 +3671,8 @@ class MainWindow(QMainWindow):
     def _on_preview_tts(self, engine_id: str) -> None:
         from src.engines.pipeline.tts_catalog import tts_engine
 
+        if self._scanning_devices:
+            return
         if self._preview_thread is not None and self._preview_thread.is_alive():
             self._append_log("上一段试听还在进行，请稍候")
             return
@@ -3593,8 +3737,7 @@ class MainWindow(QMainWindow):
         if self._preview_stop.is_set():
             return
         try:
-            import sounddevice as sd
-
+            sd = sounddevice()
             sd.play(np.frombuffer(pcm, dtype=np.int16), 16000)
             emit(f"{title} 试听播放中（默认扬声器）")
             sd.wait()
@@ -3605,9 +3748,7 @@ class MainWindow(QMainWindow):
         self._preview_stop.set()
         if self._preview_thread is not None and self._preview_thread.is_alive():
             with contextlib.suppress(Exception):
-                import sounddevice as sd
-
-                sd.stop()
+                sounddevice().stop()
             self._preview_thread.join(timeout=1.0)
         self._preview_thread = None
 
@@ -3806,6 +3947,8 @@ class MainWindow(QMainWindow):
                     self._phrase_panel.set_phrase_status(phrase.id, "翻译中…")
 
     def _on_phrase_translated(self, request: object, translation: object) -> None:
+        if self._closing:
+            return
         from src.core.phrase_translate import PhraseRequest
 
         if not isinstance(request, PhraseRequest):
@@ -4000,21 +4143,49 @@ class MainWindow(QMainWindow):
         if self._setup_dialog or (self._pending_setup and not self._pending_setup.done()):
             self._append_log("设备检查尚未结束，请稍后刷新。")
             return
-        running = bool(
-            self._channel_busy or (self._pipeline is not None and self._pipeline.active_channels())
-        )
-        rescanned = False
-        if not running:
-            from src.audio.device_listing import rescan_portaudio
+        if self._scanning_devices:
+            return
+        if (
+            self._channel_busy
+            or (self._pipeline is not None and self._pipeline.active_channels())
+            or self._music.has_open_stream
+            or self._music_switching
+            or (self._music_load_future and not self._music_load_future.done())
+            or (self._preview_thread and self._preview_thread.is_alive())
+        ):
+            self._append_log("音频设备使用中，请先停止同传、音乐和试听再刷新。")
+            return
+        self._scan_devices(rescan=True)
 
-            rescanned = rescan_portaudio()
+    def _scan_devices(self, *, rescan: bool) -> None:
+        self._scanning_devices = True
+
+        def work() -> Callable[[], None]:
+            try:
+                devices = _DeviceSnapshot.scan(rescan=rescan)
+            except Exception as exc:
+                logger.warning(f"音频设备扫描失败: {exc}")
+                devices = _DeviceSnapshot(failed=True)
+            return functools.partial(self._finish_device_scan, devices, rescan)
+
+        self._channel_ops.run(("mic", "game"), work)
+
+    def _finish_device_scan(self, devices: _DeviceSnapshot, rescan: bool) -> None:
+        self._scanning_devices = False
+        if self._closing:
+            return
+        self._devices = devices
         self._repopulate_devices_keeping_selection()
         self._rebind_devices_by_name()
         self._update_save_button()
-        if running:
-            self._append_log("音频设备列表已刷新；新插入的设备需先停止通道再刷新才会出现")
-        else:
-            self._append_log("音频设备已重新扫描" if rescanned else "音频设备列表已刷新")
+        if devices.failed:
+            self._append_log("音频设备扫描未完成，请检查音频服务后刷新设备。")
+        elif rescan:
+            found = bool(devices.inputs or devices.outputs or devices.extra)
+            self._append_log("音频设备已重新扫描" if found else "未找到音频设备")
+        if self._first_setup_pending:
+            self._first_setup_pending = False
+            self.open_quick_setup(first_run=True)
 
     def _on_advanced_toggled(self, checked: bool) -> None:
         self._apply_advanced_visibility()
@@ -4053,13 +4224,16 @@ class MainWindow(QMainWindow):
         )
 
     def open_quick_setup(self, *, first_run: bool = False, diagnostics_only: bool = False) -> None:
+        if first_run and self._scanning_devices:
+            self._first_setup_pending = True
+            return
         if self._closing or self._setup_dialog is not None or self._model_actions.busy:
             return
         if (
             self._channel_busy
             or (self._pending_setup and not self._pending_setup.done())
             or (self._pipeline and self._pipeline.active_channels())
-            or self._music.is_playing
+            or self._music.has_open_stream
             or (self._preview_thread and self._preview_thread.is_alive())
         ):
             self._show_error_once("设备使用中", "请先停止同传、音乐和试听，再检查设备。")
@@ -4094,9 +4268,13 @@ class MainWindow(QMainWindow):
     def _save_setup(self, choices: SetupChoices) -> None:
         previous = self._config
         updated = choices.build(previous)
-        save_config(updated)
-        self._config = updated
+        # Quick setup has no ordinary editor widgets, but it still uses the
+        # same validation, keyring, dirty-state and persistence path.
+        if not self._commit_config(updated, apply=False, raise_errors=True):
+            return
         try:
+            # Refresh controls before applying effects because some handlers
+            # read current labels/combos for their user-facing messages.
             self._load_config_into_ui(refresh_devices=False)
             self._apply_saved_changes(previous)
             self._show_page(0)
@@ -4104,6 +4282,7 @@ class MainWindow(QMainWindow):
             logger.exception("Failed to apply saved quick setup")
             self._show_error_once("配置已保存", "未能刷新当前界面，请重启声渡后使用。")
             return
+
         self._append_log("快速设置已保存")
         if updated.offline_on_start and not offline.enabled():
             self._status_label.setText("已保存，请重启")
@@ -4168,8 +4347,8 @@ class MainWindow(QMainWindow):
         if missing:
             QMessageBox.warning(
                 self,
-                "设备未连接",
-                "以下已保存的音频设备当前未连接：\n"
+                "设备不可用",
+                "以下设备未连接或需要重新选择：\n"
                 + "\n".join(missing)
                 + "\n\n请插上设备后点「刷新设备」，或在下拉框里改选其它设备。",
             )
@@ -4569,6 +4748,8 @@ class MainWindow(QMainWindow):
         return self._pipeline
 
     def _start_one_channel(self, channel: Literal["mic", "game"]) -> None:
+        if self._scanning_devices:
+            return
         if self._model_actions.busy:
             show_toast("请先完成或取消模型下载")
             return
@@ -5027,8 +5208,15 @@ class MainWindow(QMainWindow):
             self._pipeline,
         ):
             return
+        if entry.session_id is not None and (
+            self._pipeline is None
+            or entry.session_id != self._pipeline.write_metrics.session(entry.direction)
+        ):
+            return
+        if not entry.preserve_draft:
+            box = self._mic_preview if entry.direction == Direction.OUTBOUND else self._game_preview
+            self._set_preview(box, entry.original_text, entry.translated_text)
         if entry.direction == Direction.OUTBOUND:
-            self._set_preview(self._mic_preview, entry.original_text, entry.translated_text)
             show = self._chk_show_mic.isChecked()
             if self._dota_coach_armed and entry.is_final and self._chk_dota_coach.isChecked():
                 text = (entry.original_text or "").strip()
@@ -5036,7 +5224,6 @@ class MainWindow(QMainWindow):
                     self._disarm_dota_coach(silent=True)
                     self._send_dota_coach(text)
         else:
-            self._set_preview(self._game_preview, entry.original_text, entry.translated_text)
             show = self._chk_show_game.isChecked()
 
         if not show:
@@ -5052,6 +5239,7 @@ class MainWindow(QMainWindow):
             entry.translated_text,
             is_final=entry.is_final,
             speaker=entry.direction,
+            preserve_draft=entry.preserve_draft,
         )
 
     def _on_dota_coach_hotkey(self) -> None:
@@ -5118,6 +5306,11 @@ class MainWindow(QMainWindow):
         self._set_latency(latency_ms)
 
     def _on_channel_lost(self, direction_value: str, message: str) -> None:
+        sender = self.sender()
+        if self._closing or (
+            isinstance(sender, TranslationPipeline) and sender is not self._pipeline
+        ):
+            return
         channel: Literal["mic", "game"] = (
             "mic" if direction_value == Direction.OUTBOUND.value else "game"
         )
@@ -5339,6 +5532,8 @@ class MainWindow(QMainWindow):
     def _start_music_playback(
         self, *, show_conflict_warn: bool = True, quiet: bool = False
     ) -> bool:
+        if self._scanning_devices:
+            return False
         if self._music_switching:
             self._music_pending_autoplay = True
             return True
@@ -5349,6 +5544,9 @@ class MainWindow(QMainWindow):
                 QMessageBox.information(self, "音乐分享", "请先选择文件夹和曲目。")
                 return False
 
+        if self._cmb_output.currentData(self._DEVICE_MISSING_ROLE):
+            self._append_log("音乐输出设备不可用，请刷新或重新选择设备。")
+            return False
         out = self._cmb_output.currentData()
         out_name = self._cmb_output.currentText()
         game_capture_on = self._pipeline is not None and self._pipeline.is_channel_active(
@@ -5478,12 +5676,17 @@ class MainWindow(QMainWindow):
         self._lbl_music_time.setText(f"00:00 / {self._fmt_mmss(dur)}")
 
     def _on_music_pause(self) -> None:
+        if self._scanning_devices:
+            return
         if self._music.is_playing:
             self._music.pause()
             self._append_log("音乐已暂停")
             if not self.isActiveWindow():
                 show_toast("音乐已暂停")
         elif self._music.is_loaded:
+            if not self._music.has_open_stream:
+                self._start_music_playback()
+                return
             try:
                 self._music.resume()
                 self._show_music_sidebar()
@@ -5531,6 +5734,7 @@ class MainWindow(QMainWindow):
                     event.ignore()
                 return
             # discard: keep self._config as last saved; positions already patched in
+        self._closing = True
         if self._geometry_save_timer.isActive():
             self._geometry_save_timer.stop()
             self._persist_config()
@@ -5538,7 +5742,7 @@ class MainWindow(QMainWindow):
             timer.stop()
         self._stop_tts_preview()
         self._typed_panel.shutdown()
-        self._phrase_translator.close()
+        self._phrase_translator.close(wait=False)
         if self._phrase_overlay is not None:
             self._phrase_overlay.close()
         self._disarm_mic()
@@ -5565,7 +5769,6 @@ class MainWindow(QMainWindow):
             if self._resource_monitor is not None:
                 self._resource_monitor.stop()
         self._hotkeys.stop()
-        self._closing = True
         # A pending Volc connect can take seconds; don't leave a frozen window on screen.
         self.hide()
         self._channel_ops.shutdown(wait=True, cancel_futures=True)

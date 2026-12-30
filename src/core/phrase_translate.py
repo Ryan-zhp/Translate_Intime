@@ -90,7 +90,7 @@ class PhraseTranslator:
                     target=self._run, name="phrase-translate", daemon=True
                 )
                 self._thread.start()
-        self._queue.put(req)
+            self._queue.put(req)
         return True
 
     @property
@@ -102,22 +102,37 @@ class PhraseTranslator:
         with self._lock:
             return any(pid == phrase_id for pid, _ in self._pending)
 
-    def close(self) -> None:
-        self._stop.set()
-        self._queue.put(None)
-        thread = self._thread
-        if thread is not None and thread.is_alive():
+    def close(self, *, wait: bool = True) -> None:
+        """Drop queued requests immediately; only the inference worker releases its model."""
+        with self._lock:
+            thread = self._thread
+            if not self._stop.is_set():
+                self._stop.set()
+                self._pending.clear()
+                while True:
+                    try:
+                        self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                if thread is not None:
+                    self._queue.put(None)
+        if wait and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5.0)
-        self._release_mt()
 
     def _run(self) -> None:
+        try:
+            self._process_requests()
+        finally:
+            self._release_mt()
+
+    def _process_requests(self) -> None:
         while not self._stop.is_set():
             try:
                 req = self._queue.get(timeout=self._idle_release_s)
             except queue.Empty:
                 self._release_mt()
                 continue
-            if req is None:
+            if req is None or self._stop.is_set():
                 break
             result: str | None = None
             try:
@@ -127,7 +142,10 @@ class PhraseTranslator:
             with self._lock:
                 self._pending.discard((req.phrase_id, req.target_lang))
             if not self._stop.is_set():
-                self._on_done(req, result)
+                try:
+                    self._on_done(req, result)
+                except Exception as exc:
+                    logger.warning(f"常用语翻译回调失败: {exc}")
 
     def _backend(self) -> MtBackend:
         config = self._config_provider()
@@ -135,8 +153,13 @@ class PhraseTranslator:
         if self._mt is None or signature != self._mt_signature:
             self._release_mt()
             mt = self._mt_factory(config)
-            mt.start()
-            self._mt, self._mt_signature = mt, signature
+            self._mt = mt
+            try:
+                mt.start()
+            except Exception:
+                self._release_mt()
+                raise
+            self._mt_signature = signature
         return self._mt
 
     def _translate(self, req: PhraseRequest) -> str | None:

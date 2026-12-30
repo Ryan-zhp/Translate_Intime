@@ -127,3 +127,51 @@ def test_closed_translator_rejects_requests() -> None:
     translator, _results, _done, _ = _translator(_FakeMt())
     translator.close()
     assert not translator.request(PhraseRequest("p1", "你好", "zh", "en"))
+
+
+def test_close_during_translation_discards_queue_and_releases_on_worker():
+    mt = _FakeMt()
+    entered, resume = threading.Event(), threading.Event()
+    original = mt.translate
+
+    def blocked(text, **kwargs):
+        entered.set()
+        resume.wait(5)
+        return original(text, **kwargs)
+
+    mt.translate = blocked
+    translator, results, _, _ = _translator(mt)
+    assert translator.request(PhraseRequest("1", "a", "zh", "en"))
+    try:
+        assert entered.wait(2)
+        assert translator.request(PhraseRequest("2", "b", "zh", "en"))
+        translator.close(wait=False)
+        assert not translator.busy and not translator.is_pending("2")
+        assert mt.stopped == 0
+    finally:
+        resume.set()
+        translator.close()
+    assert mt.calls == ["a"] and not results
+    assert mt.stopped == 1 and not translator._thread.is_alive()
+
+
+def test_failed_model_start_is_cleaned_up_before_retry():
+    mt = _FakeMt()
+    original = mt.start
+
+    def fail_once():
+        mt.start = original
+        raise RuntimeError("load failed")
+
+    mt.start = fail_once
+    translator, results, done, _ = _translator(mt)
+    req = PhraseRequest("1", "a", "zh", "en")
+    try:
+        assert translator.request(req) and done.wait(2)
+        assert results == [(req, None)] and mt.stopped == 1
+        done.clear()
+        assert translator.request(req) and done.wait(2)
+        assert results[-1] == (req, "Hello")
+    finally:
+        translator.close()
+    assert mt.stopped == 2

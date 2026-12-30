@@ -189,3 +189,78 @@ def test_application_target_bypasses_endpoint_and_failure_keeps_mic(tmp_path, mo
     pipeline.stop_channel(Direction.INBOUND)
     assert pipeline.active_channels() == [Direction.OUTBOUND]
     pipeline.stop_channel(Direction.OUTBOUND)
+
+
+def test_restarting_game_ignores_retired_capture_and_keeps_mic(tmp_path, monkeypatch):
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    cfg = AppConfigModel(
+        log_dir=str(tmp_path), translation_mode="economy", vad_enabled=False, vad_game_enabled=False
+    )
+    pipeline = TranslationPipeline(cfg)
+    engine = Mock(engine_id="economy", active_directions={game, mic})
+    pipeline._engine = engine
+    pipeline._subtitle_logger.begin_session = Mock(return_value=tmp_path / "none")
+    monkeypatch.setattr("src.core.pipeline.AudioCapture", _FailOnceCapture)
+    monkeypatch.setattr(_FailOnceCapture, "instances", [])
+    monkeypatch.setattr(_FailOnceCapture, "should_fail", False)
+    monkeypatch.setattr(pipeline, "_resolve_loopback_device", lambda: "loopback:test")
+    monkeypatch.setattr(pipeline, "_validate_feedback_routes", lambda _: None)
+    lost = Mock()
+    pipeline.channel_lost.connect(lost)
+    try:
+        pipeline.start_channel(mic, play_voice=False)
+        pipeline.start_channel(game, play_voice=False)
+        for _ in range(20):
+            old = pipeline._capture_inbound
+            old_pcm, old_error = old.on_pcm, old.on_error
+            pipeline.stop_channel(game)
+            assert old.stop_calls == 1 and pipeline.active_channels() == [mic]
+            pipeline.start_channel(game, play_voice=False)
+            old_pcm(b"old!")
+            old_error(OSError("late disconnect"))
+            lost.assert_not_called()
+            engine.send_pcm.assert_not_called()
+            pipeline._capture_inbound.on_pcm(b"new!")
+            engine.send_pcm.assert_called_once_with(game, b"new!")
+            engine.send_pcm.reset_mock()
+        pipeline._capture_inbound.on_error(OSError("unplugged"))
+        lost.assert_called_once()
+        assert lost.call_args.args[0] == game.value
+    finally:
+        pipeline.stop()
+        pipeline.stop()
+    assert all(cap.stop_calls == 1 for cap in _FailOnceCapture.instances)
+    engine.close.assert_called_once()
+
+
+def test_retired_player_cannot_interrupt_new_output(tmp_path, monkeypatch):
+    pipeline = TranslationPipeline(
+        AppConfigModel(log_dir=str(tmp_path), translation_mode="economy", vad_enabled=False)
+    )
+    pipeline._engine = Mock(engine_id="economy", active_directions={Direction.OUTBOUND})
+    monkeypatch.setattr("src.core.pipeline.AudioCapture", _FailOnceCapture)
+    monkeypatch.setattr(_FailOnceCapture, "instances", [])
+    monkeypatch.setattr(_FailOnceCapture, "should_fail", False)
+    monkeypatch.setattr("src.core.pipeline.AudioPlayer", lambda _: Mock(queued_seconds=0.0))
+    monkeypatch.setattr(pipeline, "_validate_feedback_routes", lambda _: None)
+    monkeypatch.setattr(pipeline, "_refresh_outbound_echo_route", lambda: None)
+    lost = Mock()
+    pipeline.channel_lost.connect(lost)
+    try:
+        pipeline.start_channel(Direction.OUTBOUND, play_voice=True)
+        old = pipeline._player
+        error, finished = old.on_error, old.on_segment_finished
+        pipeline.stop_channel(Direction.OUTBOUND)
+        pipeline.start_channel(Direction.OUTBOUND, play_voice=True)
+        assert pipeline._player is not old
+        pipeline._tts_playing_until = 0
+        error(OSError("retired output"))
+        finished(1.0)
+        lost.assert_not_called()
+        assert pipeline._tts_playing_until == 0
+        pipeline._player.on_segment_finished(1.0)
+        assert pipeline._tts_playing_until > 0
+        pipeline._player.on_error(OSError("current output"))
+        lost.assert_called_once()
+    finally:
+        pipeline.stop()

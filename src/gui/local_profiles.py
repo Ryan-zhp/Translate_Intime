@@ -32,6 +32,7 @@ class ProfilePicker(QWidget):
         self._profiles: tuple[LocalProfile, ...] = ()
         self._paused = False
         self._controls: list[tuple[QPushButton, QLabel, QLabel]] = []
+        self._rows: list[QWidget] = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
@@ -44,24 +45,30 @@ class ProfilePicker(QWidget):
         self.current.setObjectName("fieldLabel")
         top.addWidget(self.current)
         layout.addLayout(top)
-        for i in range(3):
-            line = QHBoxLayout()
-            line.setSpacing(12)
-            button = QPushButton()
-            button.setObjectName("modelPreset")
-            button.setMinimumWidth(106)
-            button.setCheckable(True)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda _, idx=i: self._choose(idx))
-            summary = QLabel()
-            summary.setWordWrap(True)
-            status = QLabel()
-            status.setObjectName("fieldLabel")
-            line.addWidget(button)
-            line.addWidget(summary, 1)
-            line.addWidget(status)
-            layout.addLayout(line)
-            self._controls.append((button, summary, status))
+        self._layout = layout
+
+    def _add_row(self) -> None:
+        i = len(self._rows)
+        row = QWidget(self)
+        line = QHBoxLayout(row)
+        line.setContentsMargins(0, 0, 0, 0)
+        line.setSpacing(12)
+        button = QPushButton()
+        button.setObjectName("modelPreset")
+        button.setMinimumWidth(106)
+        button.setCheckable(True)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        button.clicked.connect(lambda _, idx=i: self._choose(idx))
+        summary = QLabel()
+        summary.setWordWrap(True)
+        status = QLabel()
+        status.setObjectName("fieldLabel")
+        line.addWidget(button)
+        line.addWidget(summary, 1)
+        line.addWidget(status)
+        self._layout.addWidget(row)
+        self._controls.append((button, summary, status))
+        self._rows.append(row)
 
     def sync(self, ctx: ProfileContext, draft: dict[str, str], paused: bool) -> None:
         changed = ctx != self._context or paused != self._paused
@@ -69,13 +76,24 @@ class ProfilePicker(QWidget):
             self._context = ctx
             self._paused = paused
             self._profiles = local_profiles(ctx)
+            while len(self._rows) < len(self._profiles):
+                self._add_row()
+            for index, row in enumerate(self._rows):
+                row.setVisible(index < len(self._profiles))
+                if index >= len(self._profiles):
+                    button = self._controls[index][0]
+                    button.setEnabled(False)
+                    button.setChecked(False)
         active = (
             "自定义"
             if draft["translation_mode"] == "economy" and draft["economy_asr_backend"] == "local"
             else "选择后切换至经济模式 · 本地识别"
         )
         matched = False
-        for profile, (button, summary, _) in zip(self._profiles, self._controls, strict=True):
+        if not self._profiles:
+            active = "未启用翻译通道"
+        for index, profile in enumerate(self._profiles):
+            button, summary, _status = self._controls[index]
             checked = (
                 not matched
                 and (profile.game is not None or profile.mic is not None)
@@ -87,7 +105,7 @@ class ProfilePicker(QWidget):
             if changed:
                 button.setText(profile.title)
                 summary.setText(profile.summary)
-                button.setToolTip(profile.details(ctx))
+                button.setToolTip(profile.details())
                 summary.setToolTip(button.toolTip())
                 button.setAccessibleName(f"{profile.title}，{profile.summary}")
         self.current.setText("" if matched else active)
@@ -109,10 +127,11 @@ class ProfilePicker(QWidget):
         self.cancel()
         if self._context is None:
             return
-        for profile, (button, _, label) in zip(self._profiles, self._controls, strict=True):
+        for index, profile in enumerate(self._profiles):
+            button, _, label = self._controls[index]
             label.setText(profile.problem or ("待保存目录" if self._paused else "检查中…"))
             button.setEnabled(False)
-        if self._paused or not self.isVisible():
+        if self._paused or not self.isVisible() or not self._profiles:
             return
         self._pending = self._executor.submit(
             inspect_profiles, self._profiles, self._context.offline
@@ -128,12 +147,15 @@ class ProfilePicker(QWidget):
         except Exception:
             statuses = tuple(FileStatus("检查失败", True) for _ in self._profiles)
         self._pending = None
-        for status, (button, _, label) in zip(statuses, self._controls, strict=True):
+        for index, status in enumerate(statuses):
+            button, _, label = self._controls[index]
             label.setText(status.label)
             button.setEnabled(not status.blocked)
             button.setAccessibleDescription(status.label)
 
     def _choose(self, index: int) -> None:
+        if index >= len(self._profiles):
+            return
         button = self._controls[index][0]
-        if button.isEnabled() and self._pending is None:
+        if button.isVisible() and button.isEnabled() and self._pending is None:
             self.selected.emit(self._profiles[index])

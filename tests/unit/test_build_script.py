@@ -134,3 +134,15 @@ def test_windows_build_bundles_vc_runtime_next_to_the_exe(monkeypatch, tmp_path)
     command = build.build_command(debug=False, clean=False)
 
     assert f"{dll}{build.os.pathsep}." in command
+
+
+def test_build_collects_sherpa_native_runtime(monkeypatch) -> None:
+    monkeypatch.setattr(build, "module_available", lambda _name: True)
+    monkeypatch.setattr(build, "distribution_available", lambda _name: False)
+
+    command = build.build_command(debug=False, clean=False)
+
+    assert any(
+        command[index : index + 2] == ["--collect-all", "sherpa_onnx"]
+        for index in range(len(command) - 1)
+    )

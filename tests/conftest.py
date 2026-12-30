@@ -64,6 +64,14 @@ def default_config(temp_config_dir: Path) -> AppConfigModel:
 
 
 @pytest.fixture(autouse=True)
+def _no_vad_model_download(monkeypatch) -> None:
+    """Keep startup tests offline; VAD download is covered by unit tests directly."""
+    from src.core.silero_vad import SileroVadEngine
+
+    monkeypatch.setattr(SileroVadEngine, "start_loading", lambda self: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_download_backoff(monkeypatch) -> None:
     from src.utils import http_download
 

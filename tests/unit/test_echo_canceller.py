@@ -186,3 +186,17 @@ def test_large_output_latency_is_found_by_delay_search() -> None:
     assert aec.delay_shift_samples > int(0.3 * SR)
     tail = slice(7 * SR, 10 * SR)
     assert _db(echo[tail], out[tail]) > 10.0
+
+
+def test_mic_segment_boundary_keeps_learned_path_but_not_previous_playback() -> None:
+    ref = PlaybackReference()
+    far = _speechy(SR, 42).astype(np.float32)
+    ref.push(far, end_time=1.0)
+    aec = EchoCanceller(ref, pre_ms=0)
+    aec.process((far * 8192).astype(np.int16).tobytes(), 1.0)
+    learned = aec._W.copy()
+    assert learned.any()
+    aec.end_mic_segment()
+    assert np.array_equal(aec._W, learned)
+    assert np.array_equal(ref.read(SR, SR), far)
+    assert not aec.process(bytes(320), end_time=2.0).far_active

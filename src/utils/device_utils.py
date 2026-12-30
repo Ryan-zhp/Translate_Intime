@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from dataclasses import dataclass
@@ -55,8 +56,10 @@ def detect_cuda_available() -> bool:
             import pynvml
 
             pynvml.nvmlInit()
-            count = pynvml.nvmlDeviceGetCount()
-            pynvml.nvmlShutdown()
+            try:
+                count = pynvml.nvmlDeviceGetCount()
+            finally:
+                pynvml.nvmlShutdown()
             if count > 0:
                 ok = True
         except Exception:
@@ -106,9 +109,10 @@ class ResourceMonitor:
         self._snapshot: ResourceSnapshot = ResourceSnapshot()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._running = False
+        self._stop = threading.Event()
         self._psutil_ok = False
         self._pynvml_ok = False
+        self._nvml: Any = None
         self._gpu_handle: Any = None
         self._gpu_name: str | None = None
 
@@ -119,17 +123,28 @@ class ResourceMonitor:
         except ImportError:
             pass
 
+    def _open_nvml(self) -> None:
         try:
             import pynvml
 
             pynvml.nvmlInit()
+            self._nvml = pynvml
             self._gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-            self._gpu_name = pynvml.nvmlDeviceGetName(self._gpu_handle)
-            if isinstance(self._gpu_name, bytes):
-                self._gpu_name = self._gpu_name.decode("utf-8", errors="replace")
+            name = pynvml.nvmlDeviceGetName(self._gpu_handle)
+            self._gpu_name = (
+                name.decode("utf-8", errors="replace") if isinstance(name, bytes) else name
+            )
             self._pynvml_ok = True
         except Exception:
-            self._pynvml_ok = False
+            self._close_nvml()
+
+    def _close_nvml(self) -> None:
+        self._pynvml_ok = False
+        self._gpu_handle = None
+        if self._nvml is not None:
+            with contextlib.suppress(Exception):
+                self._nvml.nvmlShutdown()
+            self._nvml = None
 
     @property
     def snapshot(self) -> ResourceSnapshot:
@@ -141,19 +156,28 @@ class ResourceMonitor:
         return self._pynvml_ok
 
     def start(self) -> None:
-        if self._running:
+        if self._thread is not None and self._thread.is_alive():
             return
-        self._running = True
+        self._stop.clear()
         self._thread = threading.Thread(target=self._loop, name="resource-monitor", daemon=True)
         self._thread.start()
 
     def stop(self) -> None:
-        self._running = False
-        if self._thread is not None:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+            if not thread.is_alive():
+                self._thread = None
 
     def _loop(self) -> None:
+        self._open_nvml()
+        try:
+            self._sample_until_stopped()
+        finally:
+            self._close_nvml()
+
+    def _sample_until_stopped(self) -> None:
         # psutil cpu_percent 第一次调用返回 0, 提前预热
         if self._psutil_ok:
             try:
@@ -162,9 +186,9 @@ class ResourceMonitor:
                 psutil.cpu_percent(interval=None)
             except Exception:
                 pass
-        while self._running:
+        while not self._stop.is_set():
             self._collect()
-            time.sleep(self._interval)
+            self._stop.wait(self._interval)
 
     def _collect(self) -> None:
         snap = ResourceSnapshot()
@@ -182,11 +206,9 @@ class ResourceMonitor:
 
         if self._pynvml_ok and self._gpu_handle is not None:
             try:
-                import pynvml
-
-                util = pynvml.nvmlDeviceGetUtilizationRates(self._gpu_handle)
+                util = self._nvml.nvmlDeviceGetUtilizationRates(self._gpu_handle)
                 snap.gpu_percent = float(util.gpu)
-                mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu_handle)
+                mem = self._nvml.nvmlDeviceGetMemoryInfo(self._gpu_handle)
                 if mem.total > 0:
                     snap.gpu_vram_percent = float(mem.used) / float(mem.total) * 100.0
                 snap.gpu_name = self._gpu_name

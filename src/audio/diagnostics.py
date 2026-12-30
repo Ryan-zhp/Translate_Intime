@@ -27,6 +27,7 @@ def _verify(endpoint: Endpoint, devices: list[dict[str, Any]]) -> None:
 def test_microphone(endpoint: Endpoint, cancel: threading.Event) -> str:
     _verify(endpoint, AudioCapture.list_input_devices())
     capture = AudioCapture(Direction.OUTBOUND, endpoint.device)
+    capture.expected_device_name = endpoint.name
     peak: int | None = None
     errors: list[Exception] = []
 
@@ -62,6 +63,7 @@ def test_microphone(endpoint: Endpoint, cancel: threading.Event) -> str:
 def test_headphones(endpoint: Endpoint, cancel: threading.Event) -> str:
     _verify(endpoint, AudioPlayer.list_devices())
     player = AudioPlayer(endpoint.device)
+    player.expected_device_name = endpoint.name
     finished = threading.Event()
     errors: list[Exception] = []
     player.on_error = errors.append

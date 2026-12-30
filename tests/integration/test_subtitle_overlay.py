@@ -108,14 +108,19 @@ def test_taller_window_shows_more_history(overlay, qtbot):
     while overlay._lanes[Direction.OUTBOUND].queue:
         overlay._advance_queue(Direction.OUTBOUND)
 
-    overlay.setGeometry(50, 60, 480, 120)
-    qtbot.wait(20)
-    short_count = overlay._history_label.text().count("line-")
+    # A Wayland compositor can override the initial size on first exposure.
+    # Only measure after that configure event, at the requested client size.
+    qtbot.waitUntil(lambda: overlay.windowHandle().isExposed())
 
-    overlay.setGeometry(50, 60, 480, 420)
-    qtbot.wait(20)
-    tall_count = overlay._history_label.text().count("line-")
+    def visible_history(height):
+        overlay.setGeometry(50, 60, 480, height)
+        assert (overlay.width(), overlay.height()) == (480, height)
+        assert overlay._plate.height() <= height
+        return overlay._history_label.text().count("line-")
 
+    short_count = visible_history(120)
+    tall_count = visible_history(420)
+    assert visible_history(120) == short_count
     assert tall_count > short_count
     assert overlay._translated.text() == "line-11"
 
@@ -379,3 +384,128 @@ def test_double_click_finishes_only_adjustment(overlay, qtbot):
     qtbot.mouseDClick(overlay, Qt.MouseButton.LeftButton)
     assert overlay.is_locked() and not overlay.isVisible()
     assert not overlay._idle_timer.isActive()
+
+
+def test_small_overlay_reveals_translation_after_reading_time_and_restores_on_cancel(qtbot):
+    game = Direction.INBOUND
+    w = SubtitleOverlay(game, font_size=36, history_lines=2)
+    qtbot.addWidget(w)
+    w.resize(380, 80)
+    w.set_text("previous", "上一句")
+    lane = w._lanes[game]
+    lane.dwell.start(100)
+    w.set_text("turn left", "向左转", is_final=False)
+    assert w._translated.text() == "上一句" and not w._live.text()
+    qtbot.waitUntil(lambda: "向左转" in w._live.text(), timeout=1000)
+    assert not w._translated.text() and not lane.dwell.isActive()
+    assert not w._history and w.rect().contains(w._plate)
+    w.clear_draft(game)
+    assert w._translated.text() == "上一句" and not lane.dwell.isActive()
+    w.set_text("turn right", "向右转", is_final=False)
+    assert "向右转" in w._live.text()
+    w.set_text("turn right", "向右转。")
+    assert w._translated.text() == "向右转。" and not w._live.text()
+    assert list(w._history) == [Caption("previous", "上一句", game)]
+
+
+def test_tight_merged_overlay_keeps_translation_when_other_draft_is_source_only(qtbot):
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    w = SubtitleOverlay(None, font_size=28, show_original=True)
+    qtbot.addWidget(w)
+    w.resize(440, w.minimumHeight())
+    w.set_text("last", "定稿", speaker=game)
+    w.set_text("next", "新译文", speaker=mic, is_final=False)
+    assert "新译文" in w._live.text()
+    w.set_text("unfinished", "正在翻译…", speaker=game, is_final=False)
+    assert "新译文" in w._live.text() and "unfinished" not in w._live.text()
+    assert "定稿" in w._translated.text() and w._lanes[game].dwell.isActive()
+    assert w.rect().contains(w._plate)
+
+
+def test_read_final_yields_only_after_last_page_and_does_not_reset_other_lane(qtbot):
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    w = SubtitleOverlay(None, font_size=28, history_lines=2)
+    qtbot.addWidget(w)
+    w.resize(440, w.minimumHeight())
+    w.set_text("", "旧句", speaker=game)
+    w.set_text("", "keep reading " * 12, speaker=mic)
+    w._lanes[game].dwell.stop()
+    lane = w._lanes[mic]
+    lane.dwell.start(1234)
+    end = lane.page_end
+    w.set_text("next", "新译文", speaker=game, is_final=False)
+    assert "新译文" in w._live.text() and "旧句" not in w._translated.text()
+    assert "keep" in w._translated.text() and "对方" in w._live.text()
+    assert lane.page_end == end and lane.dwell.interval() == 1234
+    assert not w._history and w.rect().contains(w._plate)
+    w._expire_lane(game)
+    assert "新译文" not in w._live.text()
+
+
+def test_one_available_line_prefers_speaker_without_unread_final(qtbot):
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    w = SubtitleOverlay(None, font_size=28)
+    qtbot.addWidget(w)
+    w.resize(440, w.minimumHeight())
+    w.set_text("", "定稿", speaker=game)
+    w.set_text("", "后一句", speaker=game, is_final=False)
+    w.set_text("", "先显示", speaker=mic, is_final=False)
+    assert "先显示" in w._live.text() and "后一句" not in w._live.text()
+    assert "定稿" in w._translated.text()
+    w.clear_draft(mic)
+    assert "后一句" in w._live.text()
+    assert w._lanes[game].dwell.isActive()
+
+
+def test_translation_never_skips_queued_final_in_a_short_overlay(qtbot):
+    game = Direction.INBOUND
+    w = SubtitleOverlay(game, font_size=36, history_lines=2)
+    qtbot.addWidget(w)
+    w.resize(380, 80)
+    w.set_text("", "第一句")
+    w.set_text("", "第二句")
+    lane = w._lanes[game]
+    lane.dwell.stop()
+    w.set_text("", "第三句草稿", is_final=False)
+    assert w._translated.text() == "第一句" and not w._live.text()
+    w._advance_queue(game)
+    assert w._translated.text() == "第二句" and not w._live.text()
+    lane.dwell.stop()
+    w._advance_queue(game)
+    assert "第三句草稿" in w._live.text()
+    w.clear_draft(game)
+    assert w._translated.text() == "第二句"
+    assert [c.translated for c in w._history] == ["第一句"]
+
+
+def test_compact_bilingual_retraction_never_pairs_new_source_with_old_translation(qtbot):
+    game = Direction.INBOUND
+    w = SubtitleOverlay(game, font_size=36, show_original=True)
+    qtbot.addWidget(w)
+    w.resize(380, 80)
+    w.set_text("stay here", "留在这里")
+    w._lanes[game].dwell.stop()
+    w.set_text("go", "出发", is_final=False)
+    assert w._live.text() == "出发" and not w._original.text()
+    w.set_text("do not go", "正在翻译…", is_final=False)
+    assert "出发" not in w._live.text() and w._translated.text() == "留在这里"
+    w.set_text("do not go", "不要出发", is_final=False)
+    assert w._live.text() == "不要出发" and not w._translated.text()
+    w.resize(640, 220)
+    assert w._translated.text() == "留在这里" and w._original.text() == "stay here"
+    assert w._live.text() == "不要出发" and not w._lanes[game].dwell.isActive()
+
+
+def test_two_translated_drafts_share_short_overlay_after_both_finals_are_read(qtbot):
+    game, mic = Direction.INBOUND, Direction.OUTBOUND
+    w = SubtitleOverlay(None, font_size=28)
+    qtbot.addWidget(w)
+    w.resize(450, w.minimumHeight())
+    for speaker in (game, mic):
+        w.set_text("", "已读定稿", speaker=speaker)
+    for lane in w._lanes.values():
+        lane.dwell.stop()
+    w.set_text("", "注意桥上的敌人。", speaker=game, is_final=False)
+    w.set_text("", "我马上就到。", speaker=mic, is_final=False)
+    assert "注意桥上的敌人" in w._live.text() and "我马上就到" in w._live.text()
+    assert w.rect().contains(w._plate)

@@ -94,6 +94,16 @@ class SileroVadEngine:
         )
         thread.start()
 
+    def new_stream(self) -> SileroVadEngine:
+        """Reuse the loaded ONNX session, never the input stream's recurrent state."""
+        if not self._available or self._session is None:
+            raise RuntimeError("Silero session is not ready")
+        stream = SileroVadEngine(self.model_path, sample_rate=self.sample_rate)
+        stream._session = self._session
+        stream._input_names = self._input_names.copy()
+        stream._available = True
+        return stream
+
     def reset(self) -> None:
         self._state = None
         self._h = None

@@ -77,10 +77,13 @@ def _zh_to_en(text: str) -> str | None:
         subject := _SUBJECT.get(match[1])
     ):
         return f"{subject} going around on the {_SIDE[match[2]]}"
-    if (match := re.fullmatch(r"(?:别|不要|禁止)(?:扔|丢|投掷)(.{2,3})", text)) and (
-        item := _THROWABLE.get(match[1])
-    ):
-        return f"Don't throw a {item}"
+    if match := re.fullmatch(r"(别|不要|禁止)?(?:扔|丢|投掷)(一[枚颗个])?(.{2,3})", text):
+        negative, classifier, name = match.groups()
+        if name == "燃烧瓶" and classifier in ("一枚", "一颗"):
+            return None
+        if item := _THROWABLE.get(name):
+            action = "Don't throw" if negative else "Throw"
+            return f"{action} a {item}"
     if match := re.fullmatch(r"([左右])[边侧]有 *(.{1,3}) *[个名]敌人", text):
         count = _number(match[2])
         if count and count.isdigit():
@@ -93,10 +96,14 @@ def _en_to_zh(text: str) -> str | None:
     if match := re.fullmatch(r"cover (me while i|us while we) reload", text):
         who = "我" if match[1].startswith("me") else "我们"
         return f"{who}换弹时掩护{who}"
-    if match := re.fullmatch(r"(?:don't|do not) (?:throw|toss) (?:a |the )?(.+)", text):
+    if match := re.fullmatch(r"(don't |do not )?(?:throw|toss) (a |the )?(.+)", text):
+        negative, article, name = match.groups()
+        if not negative and article != "a ":
+            return None
         for zh, en in _THROWABLE.items():
-            if en.lower() == match[1]:
-                return f"别扔{zh}"
+            if en.lower() == name:
+                classifier = "个" if zh == "燃烧瓶" else "枚"
+                return f"别扔{zh}" if negative else f"扔一{classifier}{zh}"
     if match := re.fullmatch(r"([a-z0-9]+) (enemy|enemies) on (?:the )?(left|right)", text):
         count = _number(match[1])
         if count and (count == "1") == (match[2] == "enemy"):

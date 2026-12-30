@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
+
 from src.engines.pipeline import kokoro_tts, sherpa_tts
+from src.engines.pipeline.llm_mt import hymt_model
 from src.engines.pipeline.model_catalog import (
     asr_language_problem,
     asr_option_by_id,
     channel_asr_model,
 )
-from src.engines.pipeline.model_sources import asr_source, nllb_source
+from src.engines.pipeline.model_sources import asr_source, hymt_source, nllb_source
 from src.models.config import AppConfigModel
 from src.models.enums import Direction
 from src.utils.file_integrity import matches_sha256
@@ -19,9 +22,17 @@ def check_settings(config: AppConfigModel) -> None:
     if (
         config.translation_mode != "economy"
         or config.economy_asr_backend != "local"
-        or config.economy_mt_backend != "nllb"
+        or config.economy_mt_backend not in ("nllb", "hymt")
     ):
-        raise OfflineError("离线模式请选「经济模式」＋「本地识别」＋「NLLB」，保存后再开启通道。")
+        raise OfflineError(
+            "离线模式请选「经济模式」＋「本地识别」＋「NLLB 或 Hy-MT」，保存后再开启通道。"
+        )
+
+    if (
+        config.economy_mt_backend == "hymt"
+        and hymt_model(config.economy_hymt_model).id != config.economy_hymt_model
+    ):
+        raise OfflineError("未知的离线 Hy-MT 模型")
 
 
 def _asr_ready(model_id: str) -> bool:
@@ -55,8 +66,12 @@ def check_channel(config: AppConfigModel, direction: Direction, play_voice: bool
         option = asr_option_by_id(model)
         title = option.title if option else model
         raise OfflineError(f"离线识别模型缺失或校验失败：{title}。请先在联网模式下准备所选模型。")
-    mt = nllb_source(config.economy_nllb_model)
+    hymt = config.economy_mt_backend == "hymt"
+    mt = hymt_source(config.economy_hymt_model) if hymt else nllb_source(config.economy_nllb_model)
     if not mt or not mt.manifest or not mt.manifest.ready(mt.path):
-        raise OfflineError("离线 NLLB 翻译模型缺失或校验失败，请先在联网模式下准备所选模型。")
+        name = "Hy-MT" if hymt else "NLLB"
+        raise OfflineError(f"离线 {name} 翻译模型缺失或校验失败，请先在联网模式下准备所选模型。")
+    if hymt and find_spec("llama_cpp") is None:
+        raise OfflineError("离线 Hy-MT 需要安装 llama-cpp-python。")
     if play_voice:
         check_voice(config, config.target_language if outbound else config.source_language)

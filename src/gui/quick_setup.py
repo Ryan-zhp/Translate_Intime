@@ -23,9 +23,11 @@ from PyQt6.QtWidgets import (
 )
 
 from src.audio import diagnostics
+from src.audio.device_guard import saved_device_index
 from src.core.model_settings import check_setup_files
 from src.core.quick_setup import Endpoint, SetupChoices
 from src.engines.pipeline.model_sources import nllb_source
+from src.gui.device_labels import distinguish_labels
 from src.models.config import AppConfigModel
 from src.utils import offline
 from src.utils.hotkeys import combo_to_display
@@ -58,10 +60,12 @@ def _combo(items: list[tuple[str, str]], value: str) -> QComboBox:
 def _devices(items: list[Endpoint], current: int | str | None, name: str, empty: str) -> QComboBox:
     combo = QComboBox()
     combo.addItem(empty, None)
-    for device in items:
-        combo.addItem(device.name, device)
-        if device.device == current and (not name or name == device.name):
-            combo.setCurrentIndex(combo.count() - 1)
+    choices = [(device.device, device.name) for device in items]
+    for device, label in zip(items, distinguish_labels(choices), strict=True):
+        combo.addItem(label, device)
+    selected = saved_device_index(choices, current, name)
+    if selected is not None:
+        combo.setCurrentIndex(selected + 1)
     if current is not None and not combo.currentIndex():
         combo.setItemText(0, "原设备不可用，请重选" if empty != "关闭" else "关闭")
     return combo

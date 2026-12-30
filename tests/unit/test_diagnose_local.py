@@ -70,7 +70,8 @@ def test_gate_preserves_preroll_rejects_split_and_fallback():
 def test_refuse_unpaired_or_blank_references_before_loading(monkeypatch):
     args = Namespace(model=None, asr="x-asr", audio=None, lang="both", corpus=None)
     monkeypatch.setattr(diag, "matches_sha256", lambda *a, **kw: True)
-    for row in (sample("private"), sample("  ")):
+    unannotated = bench.Sample(bench.Line(id="plain", lang="en", text="private"))
+    for row in (sample("private"), sample("  "), unannotated):
         monkeypatch.setattr(bench, "samples", Mock(return_value=[row]))
         with pytest.raises(ValueError):
             diag.run(args)

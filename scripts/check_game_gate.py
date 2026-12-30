@@ -27,14 +27,8 @@ def measure_gate(pcm: bytes, model: SileroVadEngine | None, config: AppConfigMod
     if model is not None:
         model.reset()
     backend = "silero" if model is not None else "rms"
-    gate = SpeechGate(
-        profile="game",
-        backend=backend,
-        silero_engine=model,
-        sensitivity=config.vad_sensitivity,
-        open_ms=config.vad_open_ms,
-        hangover_ms=config.vad_hangover_ms,
-        preroll_ms=config.vad_preroll_ms,
+    gate = SpeechGate.from_config(
+        config.model_copy(update={"vad_backend": backend}), "game", silero_engine=model
     )
     data = pcm + bytes(32000)
     sent = 0

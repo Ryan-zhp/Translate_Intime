@@ -127,3 +127,121 @@ def test_inference_profile_separates_wait_and_execution_without_retaining_conten
     assert not metrics._mt[IN]
     metrics.reused_preview(IN)
     assert snapshot["reused_previews"] == 0 and metrics.profile(IN)["reused_previews"] == 1
+
+
+def test_queue_durations_are_bounded_and_separate_from_cut_delay():
+    from src.core.latency import InferenceMetrics
+
+    metrics = InferenceMetrics()
+    metrics.record_queue(IN, 1.0, 1.2, 1.23)
+    metrics.record_queue(IN, None, 2, 2.005)
+    metrics.record_queue(IN, 3, 4, 3.9)
+    snapshot = metrics.durations_ms(IN)
+    assert snapshot["last_pcm_to_queue"] == [200]
+    assert snapshot["asr_queue_wait"] == [30, 5]
+    assert not metrics.durations_ms(OUT)["asr_queue_wait"]
+    for _ in range(1024):
+        metrics.record_queue(IN, None, 3, 3.001)
+    assert metrics.durations_ms(IN)["asr_queue_wait"] == [1] * 1024
+    assert snapshot["asr_queue_wait"] == [30, 5]
+    assert metrics.profile(IN)["stages"]["asr_queue_wait"]["calls"] == 1026
+
+
+def test_caption_preview_presence_survives_rounding_and_reset():
+    from src.core.latency import CaptionTrace
+
+    metrics = WriteMetrics()
+    metrics.record_caption(IN, 0, CaptionTrace(1, 2, 2.9999), 3)
+    metrics.record_caption(IN, 0, CaptionTrace(1, 2), 3)
+    preview, final = metrics.captions(IN)
+    assert preview.translation_ms == final.translation_ms == 2000
+    assert preview.had_translation_preview and not final.had_translation_preview
+    metrics.reset(IN)
+    metrics.record_caption(IN, 0, CaptionTrace(1, 2, 2.5), 3)
+    assert not metrics.captions(IN)
+
+
+def test_caption_stages_use_one_clock_and_difference_rounded_offsets():
+    from src.core.latency import CaptionTrace, FirstTranslation
+
+    metrics = WriteMetrics()
+    trace = CaptionTrace(
+        10,
+        10.0006,
+        committed=10.0012,
+        submitted=10.0018,
+        dequeued=10.0034,
+        first_mt_started=10.0046,
+    )
+    metrics.record_caption(IN, 0, trace, 10.0052)
+    (sample,) = metrics.captions(IN)
+    assert sample.breakdown == FirstTranslation(0, 1, 1, 2, 0)
+    assert sample.source_ms == 1 and sample.translation_ms == 5
+    trace.dequeued = 10.001
+    metrics.record_caption(IN, 0, trace, 10.0052)
+    assert metrics.captions(IN)[-1].breakdown is None
+    metrics.record_caption(IN, 0, trace, float("inf"))
+    assert len(metrics.captions(IN)) == 2
+
+
+def test_caption_preview_timing_ignores_later_commit_and_missing_mt():
+    from src.core.latency import CaptionTrace, FirstTranslation
+
+    metrics = WriteMetrics()
+    trace = CaptionTrace(
+        10, 11, 12, committed=13, submitted=14, dequeued=15, first_mt_started=11.75
+    )
+    metrics.record_caption(IN, 0, trace, 16)
+    trace.first_mt_started = None
+    metrics.record_caption(IN, 0, trace, 16)
+    early, missing = metrics.captions(IN)
+    assert early.breakdown == FirstTranslation(750, 0, 0, 0, 250)
+    assert missing.breakdown is None
+
+
+def test_caption_pipeline_breakdown_preserves_observed_stages_and_missing_values():
+    from src.core.latency import CaptionPipelineBreakdown, CaptionTrace
+
+    trace = CaptionTrace(
+        1.0,
+        source=1.8,
+        committed=2.0,
+        submitted=2.1,
+        dequeued=2.4,
+        first_mt_started=2.5,
+        last_pcm=1.1,
+        asr_queued=1.2,
+        asr_dequeued=1.3,
+        asr_started=1.4,
+        asr_finished=1.6,
+    )
+    assert trace.pipeline_breakdown(2.8) == CaptionPipelineBreakdown(
+        100, 100, 200, 200, 200, 300, 100, 300
+    )
+    assert trace.pipeline_breakdown(2.8).complete
+
+    trace.asr_finished = None
+    partial = trace.pipeline_breakdown(2.8)
+    assert partial is not None
+    assert partial.asr_ms is None
+    assert partial.recognition_to_source_ms is None
+    assert not partial.complete
+
+
+def test_caption_sample_attaches_pipeline_without_changing_legacy_equality():
+    from src.core.latency import CaptionPipelineBreakdown, CaptionSample, CaptionTrace
+
+    metrics = WriteMetrics()
+    trace = CaptionTrace(
+        1.0,
+        source=1.8,
+        last_pcm=1.1,
+        asr_queued=1.2,
+        asr_dequeued=1.3,
+        asr_started=1.4,
+        asr_finished=1.6,
+    )
+    metrics.record_caption(IN, 0, trace, 2.0)
+    (sample,) = metrics.captions(IN)
+    assert sample == CaptionSample(800, 1000, 1000)
+    assert sample.pipeline == CaptionPipelineBreakdown(100, 100, 200, 200, None, None, None, None)

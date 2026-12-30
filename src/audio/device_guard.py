@@ -12,6 +12,27 @@ from src.gui.device_labels import classify_device
 IS_WINDOWS = platform.system() == "Windows"
 
 
+def saved_device_index(
+    choices: list[tuple[int | str, str]], saved: int | str | None, name: str
+) -> int | None:
+    """Return a row, not a device ID. Never replace a named endpoint by its label."""
+    if saved is None:
+        return None
+    exact = [
+        i for i, (key, label) in enumerate(choices) if key == saved and (not name or name == label)
+    ]
+    if exact:
+        return exact[0] if len(exact) == 1 else None
+    if not isinstance(saved, int) or not name:
+        return None
+    # PortAudio reassigns integer indices. Never cross into a different backend
+    # or guess which of multiple like-named endpoints was previously selected.
+    matches = [
+        i for i, (key, label) in enumerate(choices) if isinstance(key, int) and label == name
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 @dataclass
 class DeviceIssue:
     level: str  # "error" | "warn" | "info"

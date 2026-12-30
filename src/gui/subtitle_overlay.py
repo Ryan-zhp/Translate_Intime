@@ -348,6 +348,7 @@ class SubtitleOverlay(QWidget):
         *,
         is_final: bool = True,
         speaker: Direction | None = None,
+        preserve_draft: bool = False,
     ) -> None:
         """A correction replaces a draft; only finals compete for this speaker's time."""
         speaker = speaker if speaker is not None else self._direction
@@ -363,7 +364,8 @@ class SubtitleOverlay(QWidget):
         if not is_final:
             lane.draft = caption if orig or trans else None
         else:
-            lane.draft = None
+            if not preserve_draft:
+                lane.draft = None
             if trans:
                 if not lane.dwell.isActive():
                     self._show_caption(lane, caption)
@@ -484,26 +486,71 @@ class SubtitleOverlay(QWidget):
                 lane.dwell.start(int(dwell * 1000))
         return blocks
 
-    def _layout_content(self) -> None:
-        entries, live = self._current_lines(), self._live_lines()
-        speakers = {e.speaker for e in entries} | {d for d, _ in live}
-        self._tagged = self.merged and len(speakers - {None}) > 1
-        budget = self.height() - 2 * _PAD_Y
-        blocks = self._fit_finals(entries, budget)
-        if blocks:
-            budget -= self._translated.sizeHint().height() + _SPACING
-
-        # Add secondary text only if it fits. A draft never displaces a final.
-        size = self._original_px() if entries else self._font_size
+    def _fit_live(
+        self, live: list[tuple[Direction | None, str]], budget: int, *, secondary: bool
+    ) -> bool:
+        size = self._original_px() if secondary else self._font_size
         style = (
-            f"color: {self._text_rgba(160 if entries else 225)}; "
+            f"color: {self._text_rgba(160 if secondary else 225)}; "
             f"font-size: {size}px; background: transparent;"
         )
         if self._live.styleSheet() != style:
             self._live.setStyleSheet(style)
         self._live.setText("<br>".join(self._compact(self._live, text, sp) for sp, text in live))
-        if live and self._live.sizeHint().height() > budget:
+        # Two tagged lines can exceed the nominal budget by a few pixels.
+        # As for finals, trim vertical padding before dropping a speaker.
+        limit = budget if secondary else self.height()
+        if live and self._live.sizeHint().height() > limit:
             self._live.clear()
+            return False
+        return True
+
+    def _still_reading(self, entry: Caption) -> bool:
+        lane = self._lanes[entry.speaker]
+        return bool(lane.dwell.isActive() or lane.queue or lane.page_end < len(entry.translated))
+
+    def _fit_captions(
+        self, entries: list[Caption], live: list[tuple[Direction | None, str]], height: int
+    ) -> tuple[list[Caption], list[str], int]:
+        blocks = self._fit_finals(entries, height)
+        budget = height - (self._translated.sizeHint().height() + _SPACING if blocks else 0)
+        if self._fit_live(live, budget, secondary=bool(entries)) or self._sample is not None:
+            return entries, blocks, budget
+
+        # A source-only update must not crowd out another speaker's translation.
+        translated = [
+            (sp, text) for sp, text in live if (draft := self._lanes[sp].draft) and draft.translated
+        ]
+        if not translated or (
+            translated != live and self._fit_live(translated, budget, secondary=bool(entries))
+        ):
+            return entries, blocks, budget
+
+        # Keep the actual lanes and page offsets intact for retractions. Don't
+        # repaginate an unread final or restart its reading timer to make room.
+        unread = [(e, b) for e, b in zip(entries, blocks, strict=True) if self._still_reading(e)]
+        kept = [e for e, _ in unread]
+        pages = [b for _, b in unread]
+        available = budget
+        if len(kept) < len(entries):
+            self._translated.setText("<br>".join(pages))
+            available = height - (self._translated.sizeHint().height() + _SPACING if pages else 0)
+            if self._fit_live(translated, available, secondary=bool(kept)):
+                return kept, pages, available
+        if len(translated) > 1:
+            # With just one free line, prefer the speaker without a final.
+            occupied = {e.speaker for e in kept}
+            choice = next((item for item in translated if item[0] not in occupied), translated[0])
+            if self._fit_live([choice], available, secondary=bool(kept)):
+                return kept, pages, available
+        self._translated.setText("<br>".join(blocks))
+        return entries, blocks, budget
+
+    def _layout_content(self) -> None:
+        entries, live = self._current_lines(), self._live_lines()
+        speakers = {e.speaker for e in entries} | {d for d, _ in live}
+        self._tagged = self.merged and len(speakers - {None}) > 1
+        entries, blocks, budget = self._fit_captions(entries, live, self.height() - 2 * _PAD_Y)
         if self._live.text():
             budget -= self._live.sizeHint().height() + _SPACING
 
@@ -585,6 +632,9 @@ class SubtitleOverlay(QWidget):
         elif lane.queue:
             self._show_caption(lane, lane.queue.popleft())
         else:
+            # A new translation may have been waiting for this last page to finish.
+            if any(other.draft and other.draft.translated for other in self._lanes.values()):
+                self._render()
             return
         self._wake()
         lane.expiry.start()

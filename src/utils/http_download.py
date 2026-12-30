@@ -127,10 +127,15 @@ def fetch_resumable(
                 if _header(r, "content-type").lower().startswith("text/html"):
                     raise DownloadError(f"镜像返回网页而不是文件（HTTP {r.status_code}）")
                 resumed = bool(offset) and r.status_code == 206
-                if resumed and _range_start(r) not in (None, offset):
+                if resumed and _range_start(r) != offset:
                     # Appending bytes from the wrong offset would silently corrupt the file.
                     logger.warning(f"续传偏移不一致（{_range_start(r)} ≠ {offset}），重新下载")
-                    resumed = False
+                    dest.unlink(missing_ok=True)
+                    raise _RetryableError("续传偏移不一致")
+                if resumed:
+                    remote_total = _range_total(r)
+                    if remote_total is None:
+                        raise _RetryableError("续传响应缺少有效 Content-Range")
                 written = offset if resumed else 0
                 length = _header(r, "content-length")
                 total = written + int(length) if length.isdigit() else None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Literal
 
 Role = Literal["mic", "output", "loopback"]
@@ -106,3 +107,12 @@ def role_hint(role: Role) -> str:
     if role == "output":
         return "翻译语音从哪播出；要进游戏就选虚拟声卡（如 CABLE Input）"
     return "选要翻译的游戏/系统声音来源（Loopback / monitor）"
+
+
+def distinguish_labels(items: list[tuple[int | str, str]]) -> list[str]:
+    """Expose a selector only on duplicate display labels; keep saved names clean."""
+    counts = Counter(label for _, label in items)
+    return [
+        label if counts[label] == 1 else f"{label} · {'#' if isinstance(key, int) else ''}{key}"
+        for key, label in items
+    ]

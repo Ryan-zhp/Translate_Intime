@@ -25,6 +25,7 @@ def window(qtbot, tmp_path, monkeypatch):
     monkeypatch.setattr(mw.MainWindow, "_ask_unsaved", lambda self, _action: "discard")
     win = mw.MainWindow()
     qtbot.addWidget(win)
+    qtbot.waitUntil(lambda: not win._scanning_devices)
     monkeypatch.setattr(win._phrase_translator, "request", lambda _request: False)
     yield win
     win._closing = True
@@ -198,7 +199,7 @@ def test_application_picker_is_explicit_async_and_session_only(window, qtbot, mo
     assert not window._cmb_loopback.isHidden() and window._application_row.isHidden()
 
 
-def test_mic_mode_monitor_and_hold_key_wait_for_save(window, monkeypatch):
+def test_mic_mode_monitor_and_hold_key_wait_for_save(window, monkeypatch, qtbot):
     from src.gui import main_window as mw
 
     monkeypatch.setattr(
@@ -208,7 +209,8 @@ def test_mic_mode_monitor_and_hold_key_wait_for_save(window, monkeypatch):
             lambda: [{"index": 8, "name": "CABLE Input"}, {"index": 4, "name": "Headphones"}]
         ),
     )
-    window._populate_devices()
+    window._scan_devices(rescan=False)
+    qtbot.waitUntil(lambda: not window._scanning_devices)
     window._cmb_output.setCurrentIndex(window._cmb_output.findData(8))
     window._cmb_mic_mode.setCurrentIndex(window._cmb_mic_mode.findData("hold"))
     window._edt_mic_hold.set_combo("<f11>")
@@ -592,7 +594,6 @@ def test_new_model_choices_follow_language_and_roundtrip_without_download(window
 def _show_profiles(window, qtbot, monkeypatch):
     monkeypatch.setattr(window, "_profile_ram", 16)
     monkeypatch.setattr(window, "_profile_llama", False)
-    monkeypatch.setattr(window, "_profile_qwen", False)
     monkeypatch.setattr(window, "_profile_missing", frozenset())
     window._chk_enable_game.setChecked(True)
     window._select_lang(window._cmb_game_source, "en")
@@ -601,7 +602,7 @@ def _show_profiles(window, qtbot, monkeypatch):
     window._show_page(3)
     window._show_settings_tab(2)
     qtbot.waitUntil(lambda: window._profiles._pending is None)
-    return window._profiles._controls
+    return [controls for controls in window._profiles._controls if controls[0].isVisible()]
 
 
 def test_profile_changes_only_draft_and_preserves_direct_mic(window, qtbot, monkeypatch):
@@ -610,37 +611,37 @@ def test_profile_changes_only_draft_and_preserves_direct_mic(window, qtbot, monk
     window._chk_enable_mic.setChecked(True)
     window._select_combo_data(window._cmb_mic_mode, "direct")
     window._select_combo_data(window._cmb_mic_asr_model, "auto")
-    light, balanced, quality = _show_profiles(window, qtbot, monkeypatch)
+    daily, short = _show_profiles(window, qtbot, monkeypatch)
     assert not window._sections["model_details"].isChecked()
     old = window._config.model_copy(deep=True)
-    assert "NLLB" in balanced[1].text() and not quality[0].isEnabled()
-    light[0].click()
-    assert light[0].isChecked() and window._cmb_game_asr_model.currentData() == ZIPFORMER_EN
-    balanced[0].click()
-    assert balanced[0].isChecked() and not light[0].isChecked()
+    assert "NLLB" in daily[1].text() and "NLLB" in short[1].text()
+    short[0].click()
+    assert short[0].isChecked() and window._cmb_game_asr_model.currentData() == ZIPFORMER_EN
+    daily[0].click()
+    assert daily[0].isChecked() and not short[0].isChecked()
     assert window._config == old and window._is_dirty()
     assert window._cmb_mic_asr_model.currentData() == "auto"
     assert window._cmb_game_asr_model.currentData() == SENSEVOICE
     window._sections["model_details"].click()
     window._select_combo_data(window._cmb_game_asr_model, "auto")
     assert window._profiles.current.text() == "自定义"
-    light[0].click()
+    short[0].click()
     window._on_save()
     assert _saved().economy_asr_game_model == ZIPFORMER_EN and not window._is_dirty()
     assert _saved().economy_asr_mic_model == "auto"
 
 
-def test_light_duplex_uses_one_model_only_after_save(window, qtbot, monkeypatch):
+def test_daily_duplex_uses_one_model_only_after_save(window, qtbot, monkeypatch):
     from src.engines.pipeline.model_catalog import SENSEVOICE
 
     window._chk_enable_mic.setChecked(True)
     window._select_combo_data(window._cmb_mic_mode, "continuous")
     window._select_combo_data(window._cmb_game_asr_model, "auto")
-    light, balanced, _ = _show_profiles(window, qtbot, monkeypatch)
+    daily, short = _show_profiles(window, qtbot, monkeypatch)
     old = window._config.model_copy(deep=True)
-    assert light[1].text().count("SenseVoice") == 1
-    assert not balanced[0].isEnabled()
-    light[0].click()
+    assert daily[1].text().count("SenseVoice") == 1
+    assert short[0].isEnabled() and "Zipformer EN" in short[1].text()
+    daily[0].click()
     assert window._config == old and window._is_dirty()
     assert window._cmb_game_asr_model.currentData() == SENSEVOICE
     assert window._cmb_mic_asr_model.currentData() == SENSEVOICE
@@ -657,9 +658,9 @@ def test_profile_cloud_draft_rollback_and_discard(window, monkeypatch, qtbot):
     window._config = window._config.model_copy(update={"translation_mode": "volc"})
     window._load_config_into_ui(refresh_devices=False)
     old = window._config.model_copy(deep=True)
-    light, _, _ = _show_profiles(window, qtbot, monkeypatch)
+    daily, _ = _show_profiles(window, qtbot, monkeypatch)
     assert "切换" in window._profiles.current.text()
-    light[0].click()
+    daily[0].click()
     assert window._cmb_translation_mode.currentData() == "economy"
     save = Mock(side_effect=OSError("unavailable"))
     monkeypatch.setattr(mw, "save_config", save)
@@ -667,7 +668,7 @@ def test_profile_cloud_draft_rollback_and_discard(window, monkeypatch, qtbot):
     assert not window._commit_from_ui() and save.call_count == 1
     assert window._config == old and window._is_dirty()
     window._load_config_into_ui(refresh_devices=False)
-    assert window._cmb_translation_mode.currentData() == "volc" and not light[0].isChecked()
+    assert window._cmb_translation_mode.currentData() == "volc" and not daily[0].isChecked()
 
 
 def test_profile_rejects_stale_inspection_on_directory_or_offline_change(
@@ -677,7 +678,7 @@ def test_profile_rejects_stale_inspection_on_directory_or_offline_change(
 
     from src.gui import local_profiles as gui
 
-    light, _, _ = _show_profiles(window, qtbot, monkeypatch)
+    daily, _ = _show_profiles(window, qtbot, monkeypatch)
     started, release = threading.Event(), threading.Event()
 
     def inspect(rows, offline):
@@ -692,27 +693,36 @@ def test_profile_rejects_stale_inspection_on_directory_or_offline_change(
     try:
         qtbot.waitUntil(started.is_set)
         window._txt_model_dir.setText(str(tmp_path / "draft"))
-        assert not light[0].isEnabled() and "保存目录" in light[2].text()
+        assert not daily[0].isEnabled() and "保存目录" in daily[2].text()
         window._chk_offline.setChecked(True)
         window._txt_model_dir.clear()
     finally:
         release.set()
     qtbot.waitUntil(first.done)
     qtbot.waitUntil(lambda: window._profiles._pending is None)
-    assert light[2].text() == "offline" and not light[0].isEnabled()
+    assert daily[2].text() == "offline" and not daily[0].isEnabled()
     assert not (tmp_path / "draft").exists()
 
 
-def test_profile_full_runtime_writes_selected_hymt_and_qwen_once(request, qtbot, monkeypatch):
-    from unittest.mock import Mock
+@pytest.fixture
+def llama_runtime(monkeypatch):
+    import sys
+    from types import SimpleNamespace
 
-    from src.core.local_profiles import HY2, HY3, QWEN, SENSEVOICE
     from src.gui import main_window as mw
 
     monkeypatch.setattr(mw, "_module_available", lambda name: True)
+    monkeypatch.setitem(sys.modules, "llama_cpp", SimpleNamespace(Llama=object))
+
+
+def test_profile_full_runtime_keeps_heavy_models_manual(request, qtbot, monkeypatch, llama_runtime):
+    from unittest.mock import Mock
+
+    from src.core.local_profiles import HY2, SENSEVOICE, ZIPFORMER_EN
+    from src.gui import main_window as mw
+
     monkeypatch.setattr(mw, "_qwen_dependency_problem", lambda: "")
     win = request.getfixturevalue("window")
-    win._profile_ram = 16
     win._chk_enable_mic.setChecked(True)
     win._chk_enable_game.setChecked(True)
     win._select_combo_data(win._cmb_mic_mode, "continuous")
@@ -723,24 +733,76 @@ def test_profile_full_runtime_writes_selected_hymt_and_qwen_once(request, qtbot,
     win._show_page(3)
     win._show_settings_tab(2)
     qtbot.waitUntil(lambda: win._profiles._pending is None)
-    _, balanced, quality = win._profiles._controls
+    daily, short, alternate = win._profiles._controls
     before = win._collect_config_from_ui()
     save = Mock()
     monkeypatch.setattr(mw, "save_config", save)
-    balanced[0].click()
-    assert win._cmb_hymt_model.currentData() == HY2
-    assert win._cmb_game_asr_model.currentData() == SENSEVOICE
-    quality[0].click()
-    assert quality[0].isChecked() and save.call_count == 0
+    short[0].click()
+    assert win._cmb_game_asr_model.currentData() == ZIPFORMER_EN
+    assert win._cmb_mic_asr_model.currentData() == SENSEVOICE
+    alternate[0].click()
+    assert alternate[0].isChecked() and not daily[0].isChecked() and not save.called
     assert win._commit_from_ui() and save.call_count == 1
     cfg = save.call_args.args[0]
-    assert cfg.economy_mt_backend == "hymt" and cfg.economy_hymt_model == HY3
-    assert (cfg.economy_asr_game_model, cfg.economy_asr_mic_model) == (QWEN, SENSEVOICE)
-    assert (
-        cfg.quality_preset == before.quality_preset
-        and cfg.economy_tts_backend == before.economy_tts_backend
-    )
+    assert cfg.economy_mt_backend == "hymt" and cfg.economy_hymt_model == HY2
+    assert cfg.economy_asr_game_model == cfg.economy_asr_mic_model == SENSEVOICE
+    assert cfg.quality_preset == before.quality_preset
+    assert cfg.economy_tts_backend == before.economy_tts_backend
     assert cfg.economy_nllb_model == before.economy_nllb_model
+    # A former quality preset remains editable without being silently reassigned.
+    legacy = cfg.model_copy(
+        update={"economy_asr_game_model": "qwen3-asr-0.6b", "economy_hymt_model": "hy-mt3-1.8b"}
+    )
+    win._config = legacy
+    win._load_config_into_ui(refresh_devices=False)
+    assert win._profiles.current.text() == "自定义"
+    assert not any(button.isChecked() for button, _, _ in win._profiles._controls)
+    loaded = win._collect_config_from_ui()
+    assert loaded.economy_asr_game_model == legacy.economy_asr_game_model
+    assert loaded.economy_hymt_model == legacy.economy_hymt_model
+
+
+def test_profile_list_shrinks_and_restores_without_stale_selection(window, qtbot, monkeypatch):
+    window._chk_enable_mic.setChecked(False)
+    daily, short = _show_profiles(window, qtbot, monkeypatch)
+    short[0].click()
+    assert short[0].isChecked()
+    window._select_lang(window._cmb_game_source, "ja")
+    qtbot.waitUntil(daily[0].isEnabled)
+    assert not short[0].isVisible() and not short[0].isChecked() and not short[0].isEnabled()
+    assert window._profiles.current.text() == "自定义"
+    window._chk_enable_game.setChecked(False)
+    assert not daily[0].isVisible() and window._profiles._pending is None
+    assert window._profiles.current.text() == "未启用翻译通道"
+    window._chk_enable_game.setChecked(True)
+    window._select_lang(window._cmb_game_source, "en")
+    qtbot.waitUntil(short[0].isEnabled)
+    assert short[0].isVisible() and short[0].isChecked()
+
+
+def test_hymt_shortcut_reuses_the_correct_row_after_language_change(request, qtbot, llama_runtime):
+    from src.core.local_profiles import HY2, SENSEVOICE
+
+    win = request.getfixturevalue("window")
+    win._chk_enable_game.setChecked(True)
+    win._chk_enable_mic.setChecked(False)
+    win._select_lang(win._cmb_game_source, "en")
+    win.show()
+    win._show_page(3)
+    win._show_settings_tab(2)
+    qtbot.waitUntil(lambda: win._profiles._pending is None)
+    _, second, third = win._profiles._controls
+    assert second[0].text() == "英语短词" and third[0].isVisible()
+    win._select_lang(win._cmb_game_source, "ja")
+    qtbot.waitUntil(second[0].isEnabled)
+    assert second[0].text() == "Hy-MT2" and not third[0].isVisible()
+    second[0].click()
+    assert win._cmb_game_asr_model.currentData() == SENSEVOICE
+    assert win._cmb_hymt_model.currentData() == HY2
+    assert win._cmb_mt_backend.currentData() == "hymt"
+    win._select_lang(win._cmb_game_source, "en")
+    qtbot.waitUntil(third[0].isEnabled)
+    assert third[0].isChecked() and not second[0].isChecked()
 
 
 def test_management_download_draft_cancel_retry_and_selection_change(window, qtbot, monkeypatch):
@@ -765,9 +827,9 @@ def test_management_download_draft_cancel_retry_and_selection_change(window, qtb
     monkeypatch.setattr(mw, "show_toast", lambda *a, **k: None)
     # English alone has two distinct ASR choices even without llama.cpp.
     window._chk_enable_mic.setChecked(False)
-    light, balanced, _ = _show_profiles(window, qtbot, monkeypatch)
-    assert light[0].isEnabled() and balanced[0].isEnabled()
-    light[0].click()
+    daily, short = _show_profiles(window, qtbot, monkeypatch)
+    assert daily[0].isEnabled() and short[0].isEnabled()
+    daily[0].click()
     before = window._config.model_copy(deep=True)
     actions = window._model_actions
     actions.download.click()
@@ -782,8 +844,8 @@ def test_management_download_draft_cancel_retry_and_selection_change(window, qtb
     assert calls[1] == calls[0] and "已就绪" in actions.status.text()
     actions.download.click()
     qtbot.waitUntil(lambda: len(calls) == 3)
-    qtbot.waitUntil(balanced[0].isEnabled)
-    balanced[0].click()
+    qtbot.waitUntil(short[0].isEnabled)
+    short[0].click()
     actions.download.click()
     qtbot.waitUntil(lambda: not actions.busy)
     assert not actions.retry and not actions.status.text() and window._config == before
@@ -846,9 +908,9 @@ def test_management_warm_requires_save_and_waits_for_actual_readiness(window, qt
 
     download_progress.clear()
     monkeypatch.setattr(mw, "show_toast", lambda *a, **k: None)
-    light, _, _ = _show_profiles(window, qtbot, monkeypatch)
-    assert light[0].isEnabled()
-    light[0].click()
+    daily, _ = _show_profiles(window, qtbot, monkeypatch)
+    assert daily[0].isEnabled()
+    daily[0].click()
     actions = window._model_actions
     actions.warm.click()
     assert window._pipeline is None
@@ -880,3 +942,102 @@ def test_management_warm_requires_save_and_waits_for_actual_readiness(window, qt
     actions.release.click()
     qtbot.waitUntil(lambda: not window._channel_busy)
     assert not pipeline.local_engine
+
+
+def test_game_gate_override_is_independent_and_survives_disable_and_save(window):
+    game = window._cmb_game_vad_sens
+    mic = window._cmb_vad_sens
+    preroll = window._spn_game_preroll
+    assert game.currentData() == "" and preroll.value() == -1
+    game.setCurrentIndex(game.findData("low"))
+    preroll.setValue(600)
+    assert window._is_dirty() and window._config.vad_game_sensitivity is None
+    window._load_config_into_ui()
+    assert game.currentData() == "" and preroll.value() == -1
+    game.setCurrentIndex(game.findData("high"))
+    preroll.setValue(0)
+    window._chk_vad_game.setChecked(False)
+    assert not game.isEnabled() and not preroll.isEnabled()
+    window._on_save()
+    saved = _saved()
+    assert saved.vad_game_preroll_ms == 0 and saved.vad_game_sensitivity == "high"
+    assert saved.vad_sensitivity == mic.currentData() == "medium"
+    window._load_config_into_ui()
+    window._chk_vad_game.setChecked(True)
+    assert game.isEnabled() and preroll.isEnabled() and preroll.value() == 0
+    assert game.currentData() == "high"
+    game.setCurrentIndex(0)
+    preroll.setValue(-1)
+    window._on_save()
+    assert _saved().vad_game_sensitivity is None and _saved().vad_game_preroll_ms is None
+
+
+def test_paired_caption_keeps_newer_draft_in_both_views(window, monkeypatch):
+    from unittest.mock import Mock
+
+    from src.core.pipeline import DirectionState
+    from src.engines.base import CaptionUpdate
+    from src.models.enums import Direction
+
+    game = Direction.INBOUND
+    p = window._ensure_pipeline()
+    monkeypatch.setattr(p, "_subtitle_logger", Mock())
+    p._directions[game] = DirectionState(game)
+    p._inbound_active = True
+    session = p.write_metrics.session(game)
+    entries = []
+    p.subtitle_ready.connect(entries.append)
+    try:
+        p._on_engine_caption(game, CaptionUpdate(session, 1, "one"))
+        p._on_engine_caption(game, CaptionUpdate(session, 2, "two", "第二句"))
+        w = window._overlays[game]
+        draft = w._lanes[game].draft
+        assert draft is not None and draft.translated == "第二句"
+        p._on_engine_caption(game, CaptionUpdate(session, 1, "old correction"))
+        p._on_engine_caption(game, CaptionUpdate(session, 1, "", final=True))
+        p._on_engine_caption(game, CaptionUpdate(session, 1, "one", "第一句", True))
+        assert len(entries) == 3
+        assert w._lanes[game].draft is draft
+        assert "第一句" in w._translated.text()
+        assert "第二句" in window._game_preview._text_label.text()
+        assert "preserve_draft" not in entries[-1].model_dump()
+        p._on_engine_caption(game, CaptionUpdate(session, 2, "two", "第二句", True))
+        assert w._lanes[game].draft is None
+        assert p._subtitle_logger.log.call_count == 2
+        p.write_metrics.reset(game)
+        window._clear_channel_preview(game)
+        window._on_subtitle_ready(entries[-1])  # Queued before restart, delivered afterwards.
+        assert window._game_preview.isHidden()
+        p._on_engine_caption(game, CaptionUpdate(session, 3, "late", "过期", True))
+        assert len(entries) == 4
+    finally:
+        p._inbound_active = False
+        window._close_overlays()
+
+
+def test_retracted_preview_keeps_last_final_in_overlay(window, monkeypatch):
+    from unittest.mock import Mock
+
+    from src.core.pipeline import DirectionState
+    from src.engines.base import CaptionUpdate
+    from src.models.enums import Direction
+
+    d = Direction.INBOUND
+    pipe = window._ensure_pipeline()
+    monkeypatch.setattr(pipe, "_subtitle_logger", Mock())
+    pipe._directions[d] = DirectionState(d)
+    pipe._inbound_active = True
+    session = pipe.write_metrics.session(d)
+    try:
+        pipe._on_engine_caption(d, CaptionUpdate(session, 1, "Stay", "留下", True))
+        pipe._on_engine_caption(d, CaptionUpdate(session, 2, "Go", "出发"))
+        overlay = window._overlays[d]
+        assert overlay._lanes[d].draft is not None
+        pipe._on_engine_caption(d, CaptionUpdate(session, 2, "", final=True))
+        assert overlay._lanes[d].draft is None
+        assert "留下" in overlay._translated.text()
+        assert window._game_preview.isHidden()
+        pipe._subtitle_logger.log.assert_called_once()
+    finally:
+        pipe._inbound_active = False
+        window._close_overlays()

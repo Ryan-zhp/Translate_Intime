@@ -1,4 +1,4 @@
-"""Run one verified CPU model per process on fixed, paired game dialogue (no downloads)."""
+"""Run one verified CPU model per process on fixed audio or annotated text (no downloads)."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import sys
 import time
 import unicodedata
 import wave
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -51,9 +52,9 @@ MT = ["nllb", *(m.id for m in HYMT_MODELS)]
 class Line(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
-    lang: Literal["zh", "en"]
+    lang: Literal["zh", "en", "ja", "ko"]
     text: str = Field(min_length=1)
-    checks: list[str] = Field(min_length=1)
+    checks: list[str] | None = Field(default=None, min_length=1)
 
 
 @dataclass(frozen=True)
@@ -84,9 +85,13 @@ def lines(lang: str, corpus: Path) -> list[Line]:
     ]
     if len({r.id for r in rows}) != len(rows):
         raise ValueError("语料 ID 重复")
-    rows = [r for r in rows if lang == "both" or r.lang == lang]
+    rows = [
+        r
+        for r in rows
+        if lang == "all" or (lang == "both" and r.lang in {"zh", "en"}) or r.lang == lang
+    ]
     if not rows or any(
-        not units(r.text, r.lang) or any(not c.strip() for c in r.checks) for r in rows
+        not units(r.text, r.lang) or any(not c.strip() for c in (r.checks or [])) for r in rows
     ):
         raise ValueError("语料为空或缺少有效原文、关键词")
     return rows
@@ -123,6 +128,8 @@ def samples(model: str, audio: Path | None, lang: str, corpus: Path = CORPUS) ->
     if (model in ASR) != (audio is not None):
         raise ValueError("识别必须指定 --audio；翻译直接使用语料原文，不接受音频")
     rows = lines(lang, corpus)
+    if model in MT and any(not r.checks for r in rows):
+        raise ValueError("纯转写语料不能用于翻译评分")
     if model in ASR and any(not supports_asr_language(ASR[model], r.lang) for r in rows):
         raise ValueError("模型不支持所选语言；纯英文模型需指定 --lang en")
     return [Sample(r, read_pcm(audio / f"{r.id}.wav") if audio else b"") for r in rows]
@@ -147,6 +154,8 @@ def edits(reference: list[str], hypothesis: list[str]) -> int:
 
 def matches(line: Line, output: str) -> bool:
     text = unicodedata.normalize("NFKC", output).casefold().replace("’", "'")
+    if not line.checks:
+        raise ValueError("缺少翻译关键词")
     return all(any(term and term in text for term in group.split("|")) for group in line.checks)
 
 
@@ -156,11 +165,11 @@ def require_files(source: ModelSource | None) -> None:
 
 
 @dataclass
-class Runner:
+class Runner[Output]:
     start: Callable[[], None]
     ready: Callable[[], bool]
     loading: Callable[[], bool]
-    infer: Callable[[Sample], str | None]
+    infer: Callable[[Sample], Output | None]
     stop: Callable[[], None]
 
 
@@ -196,7 +205,9 @@ def verified_mt(model: str) -> HyMtLocal | NllbCt2Mt:
     return mt
 
 
-def backend(model: str) -> Runner:
+def backend(model: str, *, use_callouts: bool = False) -> Runner[str]:
+    if use_callouts and model != "nllb":
+        raise ValueError("口令规则只适用于 NLLB")
     if model in ASR:
         asr = verified_asr(model)
         return Runner(
@@ -207,13 +218,21 @@ def backend(model: str) -> Runner:
             asr.stop,
         )
     mt = verified_mt(model)
+
+    def translate(sample: Sample) -> str | None:
+        line = sample.line
+        target = "en" if line.lang == "zh" else "zh"
+        if isinstance(mt, NllbCt2Mt):
+            return mt.translate(
+                line.text, source_lang=line.lang, target_lang=target, use_callouts=use_callouts
+            )
+        return mt.translate(line.text, source_lang=line.lang, target_lang=target)
+
     return Runner(
         mt.start,
         lambda: mt.configured,
         lambda: mt.warming_up,
-        lambda s: mt.translate(
-            s.line.text, source_lang=s.line.lang, target_lang="zh" if s.line.lang == "en" else "en"
-        ),
+        translate,
         mt.stop,
     )
 
@@ -228,6 +247,7 @@ def measure(
     outputs = {}
     digest = hashlib.sha256()
     lang = group[0].line.lang
+    cpu_start = time.process_time()
     for sample in group:
         line = sample.line
         digest.update(hashlib.sha256(line.model_dump_json().encode()).digest())
@@ -253,6 +273,7 @@ def measure(
     report: dict[str, object] = {
         "sha256": digest.hexdigest(),
         "count": len(group),
+        "cpu_s": round(time.process_time() - cpu_start, 3),
         "empty": empty,
         "failed": failed,
         "p50_ms": round(statistics.median(durations), 1),
@@ -274,8 +295,9 @@ def measure(
     return report
 
 
-def run(model: str, items: list[Sample], show: bool = False) -> dict[str, object]:
-    runner = backend(model)
+@contextmanager
+def ready_backend[Output](runner: Runner[Output]) -> Iterator[float]:
+    """One verified process-local backend; stop even on failed load or inference."""
     start = time.perf_counter()
     try:
         runner.start()
@@ -285,12 +307,21 @@ def run(model: str, items: list[Sample], show: bool = False) -> dict[str, object
             time.sleep(0.02)
         if not runner.ready():
             raise ValueError("模型加载失败，请检查运行库；未回退")
+        yield round((time.perf_counter() - start) * 1000, 1)
+    finally:
+        runner.stop()
+
+
+def run(model: str, items: list[Sample], show: bool = False) -> dict[str, object]:
+    runner = backend(model)
+    with ready_backend(runner) as load_ms:
         result: dict[str, object] = {
             "model": model,
             "device": "cpu",
-            "load_ms": round((time.perf_counter() - start) * 1000, 1),
+            "path": "model_only",
+            "load_ms": load_ms,
         }
-        for lang in ("en", "zh"):
+        for lang in ("en", "zh", "ja", "ko"):
             group = [s for s in items if s.line.lang == lang]
             if group:
                 runner.infer(group[0])
@@ -302,8 +333,6 @@ def run(model: str, items: list[Sample], show: bool = False) -> dict[str, object
                 resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1
             )
         return result
-    finally:
-        runner.stop()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -311,7 +340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("model", choices=["make-audio", *ASR, *MT])
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--corpus", type=Path, default=CORPUS)
-    parser.add_argument("--lang", choices=["en", "zh", "both"], default="both")
+    parser.add_argument("--lang", choices=["en", "zh", "ja", "ko", "both", "all"], default="both")
     parser.add_argument(
         "--show-outputs",
         action="store_true",

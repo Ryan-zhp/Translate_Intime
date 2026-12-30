@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from src.engines.pipeline.model_catalog import XASR, ZIPFORMER_EN, ZIPFORMER_ZH_EN
+from src.engines.pipeline.model_catalog import SENSEVOICE, XASR, ZIPFORMER_EN, ZIPFORMER_ZH_EN
 from src.engines.pipeline.model_manifests import SHERPA_ASR, XASR_RELEASE
 from src.utils.logger import logger
 from src.utils.model_fetch import ReleaseManifest, RepoManifest
@@ -220,6 +220,24 @@ _TRIM_MIN_KEEP_MS = 300
 _TRIM_MAX_RATIO = 0.4
 
 
+def _quiet_speech_gain(samples: np.ndarray) -> float:
+    """Bounded gain on an already buffered ASR chunk, not capture, VAD or playback."""
+    # No lookahead beyond this preview/final. Avoid boosting normal audio, isolated
+    # impulses, near-silence and steady background levels. Never normalize each frame.
+    frames = samples.size // 512
+    if frames < 8:
+        return 1.0
+    peak = float(np.max(np.abs(samples)))
+    if not 0 < peak < 0.125:
+        return 1.0
+    blocks = samples[: frames * 512].reshape(frames, 512)
+    rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+    floor, speech = np.percentile(rms, [10, 90])
+    if speech < max(12 / 32768, 3 * floor) or np.count_nonzero(rms >= speech / 2) < 3:
+        return 1.0
+    return min(32.0, 0.125 / peak)
+
+
 def _trim_trailing_silence(samples: np.ndarray, sample_rate: int) -> np.ndarray:
     """裁剪 PCM float32 尾部低能量段, 减少模型对静音的幻听."""
     if samples.size == 0:
@@ -276,6 +294,29 @@ _SHORT_CALLOUT = re.compile(
     r"one|two|four|five|six|ten|[左右上下停撤别不一二三四五六七八九十])[.!?。！？]?",
     re.IGNORECASE | re.ASCII,
 )
+
+
+_SPECTRUM_WINDOW = np.hanning(640).astype(np.float32)
+
+
+def _broadband_only(samples: np.ndarray) -> bool:
+    """Reject sustained, uniformly noise-like spectra, not merely quiet speech."""
+    # Bound the work to short replies. A single structured 40 ms frame is
+    # enough to keep a possible vowel, even amid much louder background noise.
+    frames = samples.size // 640
+    if not 4 <= frames <= 60:
+        return False
+    blocks = samples[: frames * 640].reshape(frames, 640)
+    energy = np.mean(blocks * blocks, axis=1)
+    active = blocks[energy > energy.max() * 0.01]
+    if len(active) < 4:
+        return False
+    power = np.abs(np.fft.rfft(active * _SPECTRUM_WINDOW, axis=1)) ** 2
+    # Spectral flatness = geometric / arithmetic mean power. Exclude silent
+    # padding above; guard exact zero bins without imposing an audio level.
+    power = np.maximum(power, np.finfo(np.float32).tiny)
+    flatness = np.exp(np.mean(np.log(power), axis=1)) / np.mean(power, axis=1)
+    return bool(flatness.min() > 0.12 and flatness.mean() > 0.25)
 
 
 def _audible_callout(text: str, samples: np.ndarray) -> bool:
@@ -470,15 +511,48 @@ class SherpaOnnxAsr:
 
     # ---- 内部方法 ----
 
-    def _recognize_with(self, recognizer: Any, pcm: bytes, lang_key: str) -> str | None:
+    def recheck_quiet_tail(self, pcm: bytes) -> str | None:
+        """Re-decode only a substantial, non-silent tail removed from English SenseVoice."""
+        if not self._started or self.model_id != SENSEVOICE:
+            return None
+        recognizer = self._recognizers.get("fixed")
+        if recognizer is None:
+            return None
+        try:
+            return self._recognize_with(recognizer, pcm, "fixed", restore_tail=True)
+        except Exception:
+            logger.debug("SenseVoice tail recheck unavailable", exc_info=True)
+            return None
+
+    def _recognize_with(
+        self, recognizer: Any, pcm: bytes, lang_key: str, *, restore_tail: bool = False
+    ) -> str | None:
         # PCM16 s16le → float32 [-1, 1]
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         if samples.size == 0:
             return None
         # Upstream VAD may already remove quiet gaps, so a steady signal can be
         # valid speech. Decode every chunk and filter meaningless text below.
+        original = samples
+        model_id = self._model_id_for_lang_key(lang_key)
+        if model_id in (SENSEVOICE, ZIPFORMER_EN, ZIPFORMER_ZH_EN):
+            gain = _quiet_speech_gain(samples)
+            if gain > 1:
+                samples = samples * gain
         if self._is_offline:
-            samples = _trim_trailing_silence(samples, 16000)
+            trimmed = _trim_trailing_silence(samples, 16000)
+            if restore_tail:
+                discarded = samples[trimmed.size :]
+                # At least half a second removed and multiple active frames.
+                # A silent pad or an isolated click cannot justify another decode.
+                if discarded.size < 8000:
+                    return None
+                frames = discarded[: discarded.size // 512 * 512].reshape(-1, 512)
+                rms = np.sqrt(np.mean(frames * frames, axis=1))
+                if np.count_nonzero(rms >= 12 / 32768) < 3:
+                    return None
+            else:
+                samples = trimmed
         stream = recognizer.create_stream()
         stream.accept_waveform(16000, samples)
 
@@ -486,18 +560,27 @@ class SherpaOnnxAsr:
             # Offline (SenseVoice): 一次性解码, result 在 stream.result.text
             recognizer.decode_stream(stream)
             result = getattr(stream, "result", None)
-            text = ""
-            if result is not None:
-                text = getattr(result, "text", None) or (
-                    result.get("text", "") if isinstance(result, dict) else str(result)
-                )
-            text = (text or "").strip()
-            # SenseVoice: 过滤事件标签 + 裁剪尾部幻听语气词
-            raw_text = text
+            if isinstance(result, dict):
+                raw_text, event = result.get("text"), result.get("event")
+            else:
+                raw_text = getattr(result, "text", result if isinstance(result, str) else None)
+                event = getattr(result, "event", None)
+            if not isinstance(raw_text, str) or not raw_text.strip():
+                return None
             text = _clean_sensevoice_output(raw_text)
-            if _is_meaningless_output(text) and (
-                _NON_SPEECH_TAG.search(raw_text) or not _audible_callout(text, samples)
-            ):
+            signal = original[: samples.size]
+            ambiguous = _is_meaningless_output(text)
+            if ambiguous:
+                # Only veto an exception to the junk filter. BGM may accompany
+                # actual speech, including otherwise valid one-word replies.
+                if not _audible_callout(text, signal) or _NON_SPEECH_TAG.search(raw_text):
+                    return None
+                if isinstance(event, str):
+                    tag = event if "<|" in event else f"<|{event}|>"
+                    if _NON_SPEECH_TAG.search(tag):
+                        return None
+            short_reply = ambiguous or text.rstrip(".!?。！？").casefold() in _SHORT_UTTERANCES
+            if short_reply and (not signal.any() or _broadband_only(signal)):
                 return None
             return text or None
 
@@ -506,7 +589,6 @@ class SherpaOnnxAsr:
         # emits a frame once it has seen its right context, so the last words
         # stay undecoded ("beautiful" → "beauti", or dropped) unless silence is
         # fed after the speech before marking the input finished.
-        model_id = self._model_id_for_lang_key(lang_key)
         tail = _XASR_TAIL_PADDING if model_id == XASR else _STREAMING_TAIL_PADDING
         stream.accept_waveform(16000, tail)
         stream.input_finished()
