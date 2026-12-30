@@ -310,6 +310,7 @@ class AppConfigModel(BaseModel):
     economy_utterance_soft_split_quiet_ms: int = Field(default=280, ge=50, le=2000)
     economy_utterance_tail_rms: float = Field(default=0.003, ge=0.0005, le=0.05)
 
+    game_vocabulary: str = ""
     hotwords: list[str] = Field(default_factory=list)
     glossary: dict[str, str] = Field(default_factory=dict)
     subtitle_history_lines: int = Field(default=0, ge=0, le=40)

@@ -324,6 +324,7 @@ class TranslationPipeline(QObject):
         shared = {
             "model_dir",
             "device_preference",
+            "game_vocabulary",
             "hotwords",
             "glossary",
             "vad_game_enabled",

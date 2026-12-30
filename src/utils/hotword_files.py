@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.models.config import AppConfigModel
 
 _REPO_HOTWORDS = Path(__file__).resolve().parents[2] / "hotwords"
 
@@ -65,3 +69,34 @@ def merge_corpus(
                 words.append(w)
         gloss.update(gl)
     return words, gloss
+
+
+_LANGUAGE_CODES = {"中": "zh", "英": "en", "俄": "ru"}
+
+
+def game_vocabularies() -> dict[str, dict[tuple[str, str], Path]]:
+    """Only resolve bundled files; a saved game ID is never a filesystem path."""
+    games: dict[str, dict[tuple[str, str], Path]] = {}
+    for path in list_hotword_files():
+        game, _, pair = path.stem.rpartition("_")
+        if game and len(pair) == 2 and all(code in _LANGUAGE_CODES for code in pair):
+            langs = (_LANGUAGE_CODES[pair[0]], _LANGUAGE_CODES[pair[1]])
+            games.setdefault(game, {})[langs] = path
+    return games
+
+
+def channel_corpus(
+    config: AppConfigModel, source: str, target: str
+) -> tuple[list[str], dict[str, str]]:
+    """Use the matching direction only; custom entries have priority, including ASR caps."""
+    words = list(config.hotwords)
+    terms = dict(config.glossary)
+    if not config.game_vocabulary:
+        return words, terms
+    path = game_vocabularies().get(config.game_vocabulary, {}).get((source, target))
+    if path is None:
+        return words, terms
+    game_words, game_terms = parse_hotword_file(path)
+    for key, value in game_terms.items():
+        terms.setdefault(key, value)
+    return list(dict.fromkeys([*words, *game_words])), terms

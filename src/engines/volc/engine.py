@@ -9,6 +9,7 @@ from src.core.volc_engine import Mode, VolcASTClient, VolcRuntime, resolve_volc_
 from src.engines.base import EngineCallbacks, EngineMode
 from src.models.config import AppConfigModel
 from src.models.enums import Direction
+from src.utils.hotword_files import channel_corpus
 from src.utils.logger import logger
 
 
@@ -46,8 +47,6 @@ class VolcTranslationEngine:
         name = direction.value
         speaker_id = getattr(self._config, "volc_speaker_id", "") or ""
         speech_rate = int(getattr(self._config, "volc_speech_rate", 0) or 0)
-        hotwords = list(getattr(self._config, "hotwords", None) or [])
-        glossary = dict(getattr(self._config, "glossary", None) or {})
 
         if name in self._runtime.clients:
             self._active.add(direction)
@@ -67,6 +66,8 @@ class VolcTranslationEngine:
                 source_language, target_language = src, tgt
             else:
                 source_language, target_language = tgt, src
+
+            hotwords, glossary = channel_corpus(self._config, source_language, target_language)
 
             def _on_usage(payload: dict[str, Any], src_name: str = name) -> None:
                 cb.on_usage(src_name, payload)

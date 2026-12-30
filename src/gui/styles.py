@@ -455,7 +455,7 @@ QPushButton#segButton {{
     background: transparent;
     border: none;
     border-radius: 9px;
-    padding: 7px 18px;
+    padding: 7px 12px;
     font-weight: 600;
     color: {t.muted};
 }}

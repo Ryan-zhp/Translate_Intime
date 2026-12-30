@@ -141,3 +141,52 @@ def test_changed_corpus_or_language_rebuilds_only_idle_engine(tmp_path, monkeypa
     assert pipeline._ensure_engine() is second
     first.close.assert_called_once()
     pipeline.close_engine()
+
+
+def test_game_vocabulary_selects_each_direction_without_changing_custom_terms():
+    from src.utils.hotword_files import channel_corpus
+
+    cfg = AppConfigModel(game_vocabulary="DOTA2", hotwords=["custom"], glossary={"Dire": "夜魇方"})
+    words, terms = channel_corpus(cfg, "en", "zh")
+    assert words[0] == "custom" and "Radiant" in words
+    assert list(terms)[0] == "Dire" and terms["Dire"] == "夜魇方"
+    assert terms["Radiant"] == "天辉" and "天辉" not in terms
+    assert channel_corpus(cfg, "zh", "en")[1]["天辉"] == "Radiant"
+    for game, source in [("DOTA2", "ja"), ("", "en"), ("../DOTA2", "en")]:
+        other = cfg.model_copy(update={"game_vocabulary": game})
+        assert channel_corpus(other, source, "zh") == (["custom"], {"Dire": "夜魇方"})
+    assert cfg.hotwords == ["custom"] and cfg.glossary == {"Dire": "夜魇方"}
+
+
+def test_game_callouts_use_directional_glossary_in_both_channels():
+    mt = echo()
+    engine = EconomyPipelineEngine(
+        config=AppConfigModel(game_vocabulary="DOTA2"), callbacks=Mock(), asr=Mock(), mt=mt
+    )
+    try:
+        assert engine._translate_sentence("Radiant!", source_lang="en", target_lang="zh") == "天辉!"
+        assert engine._translate_sentence("天辉", source_lang="zh", target_lang="en") == "Radiant"
+        mt.translate.assert_not_called()
+    finally:
+        engine.close()
+
+
+def test_game_asr_shares_hint_budget_but_split_models_get_only_their_direction(monkeypatch):
+    from src.engines.pipeline import engine
+
+    monkeypatch.setattr(engine, "_build_local_asr", lambda words, *_: words)
+    cfg = AppConfigModel(
+        game_vocabulary="DOTA2",
+        hotwords=["custom"],
+        economy_asr_backend="local",
+        economy_asr_mic_model="sensevoice",
+        economy_asr_game_model="sensevoice",
+    )
+    shared = engine.build_channel_asr(cfg)
+    assert shared[Direction.INBOUND] is shared[Direction.OUTBOUND]
+    assert shared[Direction.INBOUND][0] == "custom"
+    assert {"Radiant", "天辉"} <= set(shared[Direction.INBOUND][:50])
+    cfg.economy_asr_game_model = "other"
+    split = engine.build_channel_asr(cfg)
+    assert "Radiant" in split[Direction.INBOUND] and "天辉" not in split[Direction.INBOUND]
+    assert "天辉" in split[Direction.OUTBOUND] and "Radiant" not in split[Direction.OUTBOUND]

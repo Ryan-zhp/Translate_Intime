@@ -109,6 +109,9 @@ _EFFECT_GROUPS: dict[SettingEffect, tuple[str, ...]] = {
     ),
     SettingEffect.SWITCH_TRANSLATION_MODE: ("translation_mode",),
     SettingEffect.RESTART_CHANNEL: (
+        "game_vocabulary",
+        "hotwords",
+        "glossary",
         "economy_nllb_model",
         "economy_hymt_model",
         "economy_asr_backend",
@@ -176,6 +179,9 @@ _SECTION_GROUPS: dict[str, tuple[str, ...]] = {
         "aec_enabled",
     ),
     "translation": (
+        "game_vocabulary",
+        "hotwords",
+        "glossary",
         "translation_mode",
         "source_language",
         "target_language",

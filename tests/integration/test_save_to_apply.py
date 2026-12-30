@@ -363,6 +363,7 @@ def test_hidden_live_channel_keeps_adjustment_frame_empty(window, monkeypatch):
 def test_disclosures_preserve_draft_without_changing_settings(window):
     window.show()
     window._show_page(3)
+    window._show_settings_tab(3)
     advanced = window._sections["audio"]
     assert not advanced.isChecked() and not window._chk_vad.isVisible()
     advanced.click()
@@ -1041,3 +1042,48 @@ def test_retracted_preview_keeps_last_final_in_overlay(window, monkeypatch):
     finally:
         pipe._inbound_active = False
         window._close_overlays()
+
+
+def test_game_preset_and_settings_navigation_preserve_drafts(window, qtbot, monkeypatch):
+    resets = []
+    monkeypatch.setattr(window, "_reset_engine_for_setting", lambda update: resets.append(update))
+    window.resize(940, 600)
+    window.show()
+    window._show_page(3)
+    assert window._cmb_game_vocabulary.isVisible()
+    assert not window._spn_font.isVisible() and not window._cmb_quality.isVisible()
+    window._select_combo_data(window._cmb_game_vocabulary, "DOTA2")
+    assert window._is_dirty() and not window._config.game_vocabulary and not resets
+    window._show_settings_tab(4)
+    assert window._spn_font.isVisible() and window._chk_transcript_logging.isVisible()
+    window._show_settings_tab(0)
+    assert window._cmb_game_vocabulary.currentData() == "DOTA2"
+    window._load_config_into_ui()
+    assert not window._is_dirty() and not window._cmb_game_vocabulary.currentData()
+    window._select_combo_data(window._cmb_game_vocabulary, "CS2")
+    window._on_save()
+    assert _saved().game_vocabulary == "CS2" and not _saved().glossary
+    assert resets == [{"game_vocabulary": "CS2"}]
+    assert not window._is_dirty()
+    window._select_combo_data(window._cmb_translation_mode, "economy")
+    window._select_combo_data(window._cmb_mt_backend, "hymt")
+    window._btn_mt_model.click()
+    assert window._settings_stack.currentIndex() == 2
+    assert window._sections["model_details"].isChecked()
+    qtbot.waitUntil(lambda: not window._cmb_hymt_model.visibleRegion().isEmpty())
+    assert window._settings_tab_group.button(0).isVisible()
+
+
+def test_custom_word_import_preserves_order_and_personal_translations(qtbot):
+    from src.gui.corpus_dialog import CorpusDialog
+
+    dialog = CorpusDialog(hotwords=["Zed", "Dire"], glossary={"Dire": "自定译法"})
+    qtbot.addWidget(dialog)
+    index = dialog._cmb_file.findText("DOTA2 · 英语 → 中文")
+    assert index > 0
+    for _ in range(2):
+        dialog._cmb_file.setCurrentIndex(index)
+        dialog._on_import()
+    words, terms = dialog.result_corpus()
+    assert words[:2] == ["Zed", "Dire"] and words.count("Dire") == 1
+    assert terms["Dire"] == "自定译法" and terms["Radiant"] == "天辉"

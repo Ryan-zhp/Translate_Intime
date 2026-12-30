@@ -312,3 +312,52 @@ def test_sensevoice_tail_recheck_requires_sustained_discarded_signal():
     assert recognizer.decode_count == 1
     asr.stop()
     assert asr.recheck_quiet_tail(audio) is None
+
+
+def test_zipformer_encodes_wordpieces_without_sending_partial_hints(monkeypatch, tmp_path):
+    import sys
+    from pathlib import Path
+
+    from src.engines.pipeline.model_catalog import ZIPFORMER_EN
+    from src.engines.pipeline.sherpa_asr import local_asr_model_info
+
+    (tmp_path / "tokens.txt").write_text(
+        "<blk> 0\n▁ 1\n▁DO 2\nD 3\nO 4\nT 5\nA 6\n", encoding="utf-8"
+    )
+
+    def build(**kw):
+        assert kw["modeling_unit"] == "cjkchar+bpe"
+        assert kw["decoding_method"] == "modified_beam_search"
+        vocab = Path(kw["bpe_vocab"])
+        assert "▁DO -2\n" in vocab.read_text(encoding="utf-8")
+        assert Path(kw["hotwords_file"]).read_text(encoding="utf-8") == "DOTA\nDO AT\n"
+        return vocab
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sherpa_onnx",
+        SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=build)),
+    )
+    asr = SherpaOnnxAsr(model_id=ZIPFORMER_EN, hotwords=["Dota", "DOTA", "do  at", "Dota 2", "中"])
+    ok, exc = asr._init_recognizer("fixed", local_asr_model_info(ZIPFORMER_EN), tmp_path, "cpu")
+    assert ok, exc
+    assert not asr._recognizers["fixed"].parent.exists()
+
+
+def test_zipformer_uses_greedy_search_when_no_hints_are_encodable(monkeypatch, tmp_path):
+    import sys
+
+    from src.engines.pipeline.model_catalog import ZIPFORMER_EN
+    from src.engines.pipeline.sherpa_asr import local_asr_model_info
+
+    (tmp_path / "tokens.txt").write_text("▁ 1\nA 2\n", encoding="utf-8")
+    monkeypatch.setitem(
+        sys.modules,
+        "sherpa_onnx",
+        SimpleNamespace(OnlineRecognizer=SimpleNamespace(from_transducer=lambda **kw: kw)),
+    )
+    asr = SherpaOnnxAsr(model_id=ZIPFORMER_EN, hotwords=["A2", "天辉"])
+    ok, exc = asr._init_recognizer("fixed", local_asr_model_info(ZIPFORMER_EN), tmp_path, "cpu")
+    assert ok, exc
+    options = asr._recognizers["fixed"]
+    assert options["decoding_method"] == "greedy_search" and "hotwords_file" not in options

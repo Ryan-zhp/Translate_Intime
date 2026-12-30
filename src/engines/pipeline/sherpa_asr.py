@@ -124,6 +124,35 @@ _LANG_MODEL_MAP: dict[str, str] = {
 _PRELOAD_LANGS = ("zh", "en")
 
 
+def _zipformer_hotwords(words: list[str], tokens: Path) -> list[str]:
+    """These Zipformers have uppercase Latin BPE and individual Chinese tokens.
+
+    Never bias a partial phrase or pass unsupported characters to the native
+    encoder. Leave the original spelling in the translation glossary.
+    """
+    alphabet = {
+        piece
+        for line in tokens.read_text(encoding="utf-8").splitlines()
+        if line.strip() and len(piece := line.split()[0]) == 1 and piece != "▁"
+    }
+    phrases: dict[str, None] = {}
+    for word in words:
+        text = " ".join(word.upper().split())
+        if text and all(c == " " or c in alphabet for c in text):
+            phrases[text] = None
+    return list(phrases)
+
+
+def _zipformer_vocab(tokens: Path, dest: Path) -> None:
+    # These releases lack merge scores. Approximate them by token rank: the BPE
+    # encoder should prefer common low-ID pieces over rare ones.
+    with dest.open("w", encoding="utf-8", newline="\n") as stream:
+        for line in tokens.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                piece, token_id = line.split()
+                stream.write(f"{piece} {-int(token_id)}\n")
+
+
 def _export_bpe_vocab(model: Path, dest: Path) -> None:
     # The native vocabulary parser requires text and can exit on binary protobuf input.
     import sentencepiece as spm
@@ -685,9 +714,12 @@ class SherpaOnnxAsr:
             return True, None
 
         # ---- 流式模型 (OnlineRecognizer Transducer) ----
-        decoding_method = "modified_beam_search" if self._hotwords else "greedy_search"
         try:
             files = info["files"]
+            words = self._hotwords
+            if words and "bpe" not in files:
+                words = _zipformer_hotwords(words, cache_dir / files["tokens"])
+            decoding_method = "modified_beam_search" if words else "greedy_search"
             kwargs: dict[str, Any] = {
                 "tokens": str(cache_dir / files["tokens"]),
                 "encoder": str(cache_dir / files["encoder"]),
@@ -700,18 +732,20 @@ class SherpaOnnxAsr:
                 "enable_endpoint_detection": False,
                 "provider": provider,
             }
-            if self._hotwords:
+            if words:
                 # Sherpa reads both files during construction. Do not retain user terms on disk.
                 with tempfile.TemporaryDirectory(prefix="soundferry-asr-") as temp:
-                    words = self._hotwords
+                    vocab = Path(temp) / "bpe.vocab"
                     if "bpe" in files:
                         # X-ASR uses word-initial pieces (▁上, ▁海), not raw CJK tokens.
                         words = [re.sub(r"([\u3400-\u9fff])", r" \1 ", word) for word in words]
                         words = [" ".join(word.split()) for word in words]
-                        vocab = Path(temp) / "bpe.vocab"
                         _export_bpe_vocab(cache_dir / files["bpe"], vocab)
                         kwargs["modeling_unit"] = "bpe"
-                        kwargs["bpe_vocab"] = str(vocab)
+                    else:
+                        _zipformer_vocab(cache_dir / files["tokens"], vocab)
+                        kwargs["modeling_unit"] = "cjkchar+bpe"
+                    kwargs["bpe_vocab"] = str(vocab)
                     hotwords = Path(temp) / "hotwords.txt"
                     hotwords.write_text("\n".join(words) + "\n", encoding="utf-8")
                     kwargs["hotwords_file"] = str(hotwords)
@@ -721,7 +755,7 @@ class SherpaOnnxAsr:
                 recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(**kwargs)
             logger.info(
                 f"sherpa-onnx ASR provider={provider} decoding={decoding_method} "
-                f"hotwords={len(self._hotwords)} ({lang_key})"
+                f"hotwords={len(words)}/{len(self._hotwords)} ({lang_key})"
             )
         except Exception as exc:
             return False, exc

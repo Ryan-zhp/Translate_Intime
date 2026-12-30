@@ -451,7 +451,7 @@ class MainWindow(QMainWindow):
         self._pages.addWidget(self._wrap_scroll(self._build_game_column()))
         self._pages.addWidget(self._wrap_scroll(self._build_mic_column()))
         self._pages.addWidget(self._wrap_scroll(self._build_music_column()))
-        self._pages.addWidget(self._wrap_scroll(self._build_settings_panel()))
+        self._pages.addWidget(self._build_settings_panel())
         self._pages.addWidget(self._wrap_scroll(self._build_typed_page()))
         self._pages.addWidget(self._build_transcripts_page())
         self._pages.addWidget(self._build_phrase_page())
@@ -953,7 +953,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(btn_row)
         return card
 
-    _SETTINGS_TABS = ("常规", "云端服务", "本地模型", "助手")
+    _SETTINGS_TABS = ("翻译", "云端服务", "本地模型", "声音", "字幕与记录", "Dota 助手")
 
     def _build_settings_panel(self) -> QWidget:
         root = QWidget()
@@ -986,6 +986,8 @@ class MainWindow(QMainWindow):
             self._build_settings_general,
             self._build_settings_cloud,
             self._build_settings_local,
+            self._build_settings_audio,
+            self._build_settings_subtitles,
             self._build_settings_assistant,
         ):
             page = QWidget()
@@ -994,26 +996,28 @@ class MainWindow(QMainWindow):
             lay.setSpacing(12)
             build(lay)
             lay.addStretch(1)
-            self._settings_stack.addWidget(page)
+            self._settings_stack.addWidget(self._wrap_scroll(page))
         outer.addWidget(self._settings_stack, 1)
         self._show_settings_tab(0)
         self._refresh_settings_usage()
         return root
 
     def _show_settings_tab(self, index: int) -> None:
-        # QStackedWidget sizes to its tallest page; ignore hidden pages so short
-        # tabs do not leave a long empty scroll area.
-        for i in range(self._settings_stack.count()):
-            page = self._settings_stack.widget(i)
-            if page is None:
-                continue
-            policy = QSizePolicy.Policy.Preferred if i == index else QSizePolicy.Policy.Ignored
-            page.setSizePolicy(QSizePolicy.Policy.Preferred, policy)
         self._settings_stack.setCurrentIndex(index)
         button = self._settings_tab_group.button(index)
         if button is not None:
             button.setChecked(True)
-        self._settings_stack.updateGeometry()
+
+    def _open_translation_model(self) -> None:
+        hymt = self._cmb_mt_backend.currentData() == "hymt"
+        self._show_settings_tab(2)
+        self._sections["model_details"].setChecked(True)
+        self._sections["hymt" if hymt else "local_mt"].setChecked(True)
+        scroll = self._settings_stack.currentWidget()
+        model = self._cmb_hymt_model if hymt else self._cmb_nllb_model
+        if isinstance(scroll, QScrollArea):
+            QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(model, 0, 120))
+        model.setFocus()
 
     def _disclosure(self, parent: QVBoxLayout, key: str, title: str) -> QVBoxLayout:
         """Hide the container, never rebuild its editors or discard a draft."""
@@ -1292,7 +1296,7 @@ class MainWindow(QMainWindow):
             combo.setEditText(value)
         combo.blockSignals(False)
 
-    # ── 常规 ────────────────────────────────────────────────────────────
+    # ── 翻译 ────────────────────────────────────────────────────────────
     def _build_settings_general(self, page: QVBoxLayout) -> None:
         layout = self._settings_card(page, "翻译引擎")
         self._chk_offline = QCheckBox("下次启动离线运行")
@@ -1343,7 +1347,7 @@ class MainWindow(QMainWindow):
         self._cmb_mt_backend = QComboBox()
         self._prep_combo(self._cmb_mt_backend)
         self._cmb_mt_backend.addItem("本地 · NLLB（离线）", "nllb")
-        self._cmb_mt_backend.addItem("本地 · Hy-MT 混元翻译（llama.cpp）", "hymt")
+        self._cmb_mt_backend.addItem("本地 · Hy-MT 混元翻译", "hymt")
         self._cmb_mt_backend.addItem("大模型 · OpenAI 兼容接口", "llm")
         self._cmb_mt_backend.addItem("云端 · MyMemory（免费）", "mymemory")
         self._cmb_mt_backend.addItem("自动 · 可联网（NLLB → Argos → MyMemory）", "auto")
@@ -1351,13 +1355,16 @@ class MainWindow(QMainWindow):
             "本地翻译失败不会向在线服务发送文本；自动模式可能将文本发送至 MyMemory。\n"
             "仅限翻译环节，语音识别、合成和打字翻译另计。\n"
             "LLM：DeepSeek / 通义 / Ollama / LM Studio 等，带上下文与术语表，失败回退 NLLB；\n"
-            "Hy-MT：腾讯混元翻译 GGUF，型号（1.8B / 7B）在「本地模型」页选，需 pip install llama-cpp-python。\n"
+            "Hy-MT：使用本地混元模型，可在「本地模型」切换型号。\n"
             "保存后重新开启通道生效。"
         )
         if not _module_available("llama_cpp"):
             self._disable_combo_item(self._cmb_mt_backend, "hymt", _missing_runtime("llama.cpp"))
         self._cmb_mt_backend.currentIndexChanged.connect(self._refresh_settings_usage)
-        self._form_row(eco, "翻译", self._cmb_mt_backend)
+        self._btn_mt_model = QPushButton("选择模型")
+        self._btn_mt_model.setObjectName("ghostButton")
+        self._btn_mt_model.clicked.connect(self._open_translation_model)
+        self._form_row(eco, "文本翻译", self._cmb_mt_backend, self._btn_mt_model)
 
         from src.engines.pipeline.tts_catalog import TTS_ENGINE_ORDER, tts_engine
 
@@ -1390,6 +1397,33 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._economy_rows)
         layout.addWidget(self._lbl_engine_hint)
 
+        from src.utils.hotword_files import game_vocabularies
+
+        layout = self._settings_card(page, "游戏词表")
+        self._game_vocabularies = game_vocabularies()
+        self._cmb_game_vocabulary = QComboBox()
+        self._prep_combo(self._cmb_game_vocabulary)
+        self._cmb_game_vocabulary.addItem("不使用内置词表", "")
+        for game in self._game_vocabularies:
+            self._cmb_game_vocabulary.addItem(game.replace("_", " "), game)
+        self._cmb_game_vocabulary.setToolTip("根据翻译方向使用游戏术语。自定义译法优先。")
+        self._btn_corpus = QPushButton("自定义词条")
+        self._btn_corpus.setObjectName("ghostButton")
+        self._btn_corpus.clicked.connect(self._on_edit_corpus)
+        self._form_row(layout, "游戏", self._cmb_game_vocabulary, self._btn_corpus)
+        self._lbl_corpus = QLabel()
+        self._lbl_corpus.setObjectName("fieldLabel")
+        layout.addWidget(self._lbl_corpus)
+        for box in (self._cmb_game_vocabulary, self._cmb_mic_source, self._cmb_mic_target):
+            box.currentIndexChanged.connect(self._refresh_corpus_label)
+
+        self._btn_stop = QPushButton("停止全部")
+        self._btn_stop.setObjectName("dangerButton")
+        self._btn_stop.setEnabled(False)
+        self._btn_stop.clicked.connect(self._on_stop)
+        page.addWidget(self._btn_stop)
+
+    def _build_settings_subtitles(self, page: QVBoxLayout) -> None:
         layout = self._settings_card(page, "字幕外观")
         self._spn_font = QSpinBox()
         self._spn_font.setRange(12, 72)
@@ -1451,6 +1485,21 @@ class MainWindow(QMainWindow):
         overlay_row.addStretch(1)
         layout.addLayout(overlay_row)
 
+        layout = self._settings_card(page, "翻译记录")
+        self._chk_transcript_logging = QCheckBox("将翻译记录保存在本机")
+        self._chk_transcript_logging.setToolTip("关闭后不再将原文和译文写入本地文件")
+        self._spn_transcript_retention = QSpinBox()
+        self._spn_transcript_retention.setRange(1, 3650)
+        self._spn_transcript_retention.setPrefix("保留 ")
+        self._spn_transcript_retention.setSuffix(" 天")
+        self._chk_transcript_logging.toggled.connect(self._spn_transcript_retention.setEnabled)
+        archive_row = QHBoxLayout()
+        archive_row.addWidget(self._chk_transcript_logging)
+        archive_row.addWidget(self._spn_transcript_retention)
+        archive_row.addStretch(1)
+        layout.addLayout(archive_row)
+
+    def _build_settings_audio(self, page: QVBoxLayout) -> None:
         layout = self._settings_card(page, "声音处理", desc="重新开启通道后生效")
         self._cmb_quality = QComboBox()
         self._prep_combo(self._cmb_quality)
@@ -1568,36 +1617,6 @@ class MainWindow(QMainWindow):
         row.addWidget(self._spn_game_preroll, 1)
         for control in (self._cmb_game_vad_sens, self._spn_game_preroll):
             self._chk_vad_game.toggled.connect(control.setEnabled)
-
-        layout = self._settings_card(page, "记录与词表")
-        self._chk_transcript_logging = QCheckBox("将翻译记录保存在本机")
-        self._chk_transcript_logging.setToolTip("关闭后不再将原文和译文写入本地文件")
-        self._spn_transcript_retention = QSpinBox()
-        self._spn_transcript_retention.setRange(1, 3650)
-        self._spn_transcript_retention.setPrefix("保留 ")
-        self._spn_transcript_retention.setSuffix(" 天")
-        self._chk_transcript_logging.toggled.connect(self._spn_transcript_retention.setEnabled)
-        archive_row = QHBoxLayout()
-        archive_row.addWidget(self._chk_transcript_logging)
-        archive_row.addWidget(self._spn_transcript_retention)
-        archive_row.addStretch(1)
-        layout.addLayout(archive_row)
-        self._btn_corpus = QPushButton("热词/术语")
-        self._btn_corpus.setObjectName("ghostButton")
-        self._btn_corpus.clicked.connect(self._on_edit_corpus)
-        self._lbl_corpus = QLabel("热词 0 / 术语 0")
-        self._lbl_corpus.setObjectName("fieldLabel")
-        corpus_row = QHBoxLayout()
-        corpus_row.addWidget(self._btn_corpus)
-        corpus_row.addWidget(self._lbl_corpus)
-        corpus_row.addStretch(1)
-        layout.addLayout(corpus_row)
-
-        self._btn_stop = QPushButton("停止全部")
-        self._btn_stop.setObjectName("dangerButton")
-        self._btn_stop.setEnabled(False)
-        self._btn_stop.clicked.connect(self._on_stop)
-        page.addWidget(self._btn_stop)
 
     # ── 云端服务 ─────────────────────────────────────────────────────────
     def _build_settings_cloud(self, page: QVBoxLayout) -> None:
@@ -1764,7 +1783,7 @@ class MainWindow(QMainWindow):
         page.addWidget(card)
         self._download_card = self._card()
         page.addWidget(self._download_card)
-        page = self._disclosure(page, "model_details", "高级设置 · 型号、存储与推理设备")
+        page = self._disclosure(page, "model_details", "模型选择与存储")
         layout = self._settings_card(
             page,
             "模型存储与下载",
@@ -1899,9 +1918,7 @@ class MainWindow(QMainWindow):
             self._cmb_hymt_model.setItemData(
                 self._cmb_hymt_model.count() - 1, hy.note, Qt.ItemDataRole.ToolTipRole
             )
-        self._cmb_hymt_model.setToolTip(
-            "翻译选 Hy-MT 时使用；需 pip install llama-cpp-python，首次使用时下载"
-        )
+        self._cmb_hymt_model.setToolTip("选择混元翻译使用的本地模型")
         self._form_row(layout, "模型", self._cmb_hymt_model)
         self._model_source_row(
             layout, lambda: hymt_source(str(self._cmb_hymt_model.currentData() or ""))
@@ -2327,6 +2344,7 @@ class MainWindow(QMainWindow):
 
         self._sync_local_profiles()
         self._economy_rows.setVisible(eco)
+        self._btn_mt_model.setVisible(mt in ("nllb", "hymt"))
         notes = []
         if self._chk_offline.isChecked():
             notes.append("离线需本地识别和 NLLB 或 Hy-MT，朗读需 Kokoro 或 MeloTTS。")
@@ -3176,6 +3194,7 @@ class MainWindow(QMainWindow):
         write_fields(self._setting_bindings["audio"], cfg)
         self._rebind_devices_by_name()
         self._apply_advanced_visibility()
+        self._select_combo_data(self._cmb_game_vocabulary, cfg.game_vocabulary)
         self._corpus_hotwords = list(getattr(cfg, "hotwords", None) or [])
         self._corpus_glossary = dict(getattr(cfg, "glossary", None) or {})
         self._refresh_corpus_label()
@@ -3351,7 +3370,10 @@ class MainWindow(QMainWindow):
             self._refresh_usage_chip(self._usage_tracker.state)
             self._apply_translation_mode({**engine, "translation_mode": cfg.translation_mode})
         elif engine:
-            stopped = self._reset_economy_engine(engine)
+            if changes.has("game_vocabulary", "hotwords", "glossary"):
+                stopped = self._reset_engine_for_setting(engine)
+            else:
+                stopped = self._reset_economy_engine(engine)
             msg = (
                 "引擎/模型设置已保存，通道已停止；重新开启后生效"
                 if stopped
@@ -3523,6 +3545,7 @@ class MainWindow(QMainWindow):
             volc_iam_ak=self._txt_volc_iam_ak.text().strip(),
             volc_iam_sk=self._txt_volc_iam_sk.text().strip(),
             volc_console_app_id=self._txt_volc_console_app.text().strip(),
+            game_vocabulary=self._cmb_game_vocabulary.currentData() or "",
             hotwords=list(getattr(self, "_corpus_hotwords", None) or []),
             glossary=dict(getattr(self, "_corpus_glossary", None) or {}),
             transcript_logging_enabled=self._chk_transcript_logging.isChecked(),
@@ -3830,7 +3853,16 @@ class MainWindow(QMainWindow):
     def _refresh_corpus_label(self) -> None:
         hw = getattr(self, "_corpus_hotwords", None) or []
         gl = getattr(self, "_corpus_glossary", None) or {}
-        self._lbl_corpus.setText(f"热词 {len(hw)} / 术语 {len(gl)}")
+        game = self._cmb_game_vocabulary.currentData()
+        parts = []
+        if game:
+            pair = (self._cmb_mic_source.currentData(), self._cmb_mic_target.currentData())
+            if pair not in self._game_vocabularies[game]:
+                parts.append("当前语言组合没有内置词表")
+        if hw or gl:
+            parts.append(f"自定义：{len(hw)} 个热词，{len(gl)} 条译法")
+        self._lbl_corpus.setText("  ·  ".join(parts))
+        self._lbl_corpus.setVisible(bool(parts))
 
     def _on_edit_corpus(self) -> None:
         from src.gui.corpus_dialog import CorpusDialog

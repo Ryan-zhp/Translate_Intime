@@ -11,6 +11,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from itertools import zip_longest
 
 from src.core.latency import AudioTrace, CaptionTrace, InferenceMetrics, PreviewEvent
 from src.core.latency import InferenceStage as Stage
@@ -44,6 +45,7 @@ from src.engines.pipeline.whisper_asr import FasterWhisperAsr, whisper_model_inf
 from src.models.config import AppConfigModel
 from src.models.enums import Direction
 from src.utils import offline
+from src.utils.hotword_files import channel_corpus
 from src.utils.logger import logger
 
 _ASR_LABELS = {
@@ -370,8 +372,7 @@ def _volc_asr_credentials(config: AppConfigModel) -> tuple[str, str, str]:
     return key, "", ""
 
 
-def _build_local_asr(config: AppConfigModel, device_pref: str, local_model: str) -> AsrBackend:
-    hotwords = list(getattr(config, "hotwords", None) or [])
+def _build_local_asr(hotwords: list[str], device_pref: str, local_model: str) -> AsrBackend:
     if is_qwen_asr_model(local_model):
         return QwenLocalAsr(
             model_id=local_model,
@@ -399,22 +400,30 @@ def build_channel_asr(config: AppConfigModel) -> ChannelAsr:
     if offline.enabled() and config.economy_asr_backend != "local":
         raise offline.OfflineError("离线模式只允许本地识别")
     asr_pref = resolve_economy_asr_backend(config)
+    src, tgt = config.source_language, config.target_language
+    words = {
+        Direction.OUTBOUND: channel_corpus(config, src, tgt)[0],
+        Direction.INBOUND: channel_corpus(config, tgt, src)[0],
+    }
+    # Some recognizers take only the first 50 hints. Share that budget fairly.
+    combined = list(dict.fromkeys(w for pair in zip_longest(*words.values()) for w in pair if w))
     if asr_pref == "live_captions" or asr_pref not in LOCAL_ASR_BACKENDS:
-        shared = _build_shared_asr(config, asr_pref)
+        shared = _build_shared_asr(config, asr_pref, combined)
         return {Direction.OUTBOUND: shared, Direction.INBOUND: shared}
     device = task_device(config, "asr")
     by_model: dict[str, AsrBackend] = {}
     result: ChannelAsr = {}
-    for direction in (Direction.OUTBOUND, Direction.INBOUND):
-        model = channel_asr_model(config, direction)
+    models = {direction: channel_asr_model(config, direction) for direction in words}
+    share_model = len(set(models.values())) == 1
+    for direction, model in models.items():
         if model not in by_model:
-            by_model[model] = _build_local_asr(config, device, model)
+            hints = combined if share_model else words[direction]
+            by_model[model] = _build_local_asr(hints, device, model)
         result[direction] = by_model[model]
     return result
 
 
-def _build_shared_asr(config: AppConfigModel, asr_pref: str) -> AsrBackend:
-    hotwords = list(getattr(config, "hotwords", None) or [])
+def _build_shared_asr(config: AppConfigModel, asr_pref: str, hotwords: list[str]) -> AsrBackend:
     if asr_pref == "live_captions":
         # Windows Live Captions (系统级 ASR, 低占用高准确率, 仅 Win11 22H2+)
         asr: AsrBackend = LiveCaptionsAsr(device_preference=task_device(config, "asr"))
@@ -741,6 +750,11 @@ class EconomyPipelineEngine:
             if isinstance(self._mt, (NllbCt2Mt, HyMtLocal)):
                 self._mt = CachedMt(self._mt, max_entries=config.economy_mt_cache_size)
         self._glossary = Glossary(config.glossary)
+        self._game_glossaries: dict[tuple[str, str], Glossary] = {}
+        if config.game_vocabulary:
+            for direction in (Direction.OUTBOUND, Direction.INBOUND):
+                pair = self._langs_for(direction)
+                self._game_glossaries[pair] = Glossary(channel_corpus(config, *pair)[1])
         self._tts: TtsBackend = tts or UnconfiguredTts()
         self._active: set[Direction] = set()
         self._play_voice: dict[Direction, bool] = {}
@@ -2279,7 +2293,8 @@ class EconomyPipelineEngine:
         self, sentence: str, *, source_lang: str, target_lang: str
     ) -> str | None:
         try:
-            return self._glossary.translate(
+            glossary = self._game_glossaries.get((source_lang, target_lang), self._glossary)
+            return glossary.translate(
                 self._mt, sentence, source_lang=source_lang, target_lang=target_lang
             )
         except DamagedTermsError:
