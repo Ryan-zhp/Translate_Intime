@@ -124,7 +124,7 @@ def test_portaudio_keeps_distinct_prefixes_and_same_api_duplicates(monkeypatch, 
         device_listing, "sounddevice", lambda: SimpleNamespace(query_devices=lambda: devices)
     )
     monkeypatch.setattr(device_listing, "_hostapi_name", lambda api: ["MME", "Windows WASAPI"][api])
-    monkeypatch.setattr(device_listing, "list_pulse_sinks", lambda: [])
+    monkeypatch.setattr(device_listing, "_pulse_sinks", lambda: None)
     listed = getattr(device_listing, f"list_{direction}_devices")()
     assert {(d["index"], d["name"]) for d in listed} == {
         (0, "USB"),
@@ -188,16 +188,18 @@ def test_failed_linux_probe_is_bounded_and_only_refresh_retries(monkeypatch):
     monkeypatch.setattr(portaudio, "_failed", False)
     monkeypatch.setattr(portaudio.subprocess, "run", probe)
     monkeypatch.setattr(
-        device_listing, "list_pulse_sinks", lambda: [{"name": "sink", "description": "Output"}]
+        device_listing,
+        "_pulse_sinks",
+        lambda: [{"name": "sink", "description": "Output", "index": "1", "state": "IDLE"}],
     )
+    monkeypatch.setattr(device_listing, "list_pulse_sources", lambda **_kwargs: [])
     monkeypatch.setattr(stream, "IS_WINDOWS", False)
     monkeypatch.setattr(
         stream,
         "_add_pulse_devices",
         lambda result, seen: result["input"].append({"id": "sink.monitor"}),
     )
-    with pytest.raises(portaudio.AudioUnavailableError):
-        AudioCapture.list_input_devices()
+    assert AudioCapture.list_input_devices() == []
     assert AudioPlayer.list_devices()[0]["index"] == "sink"
     assert stream.list_audio_devices()["input"] == [{"id": "sink.monitor"}]
     assert portaudio._backend is None and probe.call_count == 1
@@ -224,3 +226,130 @@ def test_failed_reinitialization_does_not_terminate_twice(monkeypatch):
     assert portaudio.sounddevice() is fake
     fake._terminate.assert_called_once()
     assert fake._initialize.call_count == 2
+
+
+def test_pactl_parser_preserves_stable_ids_and_marks_monitors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sources = """Source #10
+\tState: IDLE
+\tName: alsa_input.usb-Blue-Mic.analog-stereo
+\tDescription: Blue USB Microphone
+Source #11
+\tState: SUSPENDED
+\tName: alsa_output.virtual.monitor
+\tDescription: Monitor of Virtual Output
+\tMonitor of Sink: 9
+"""
+
+    def run(args, **_kwargs):
+        return SimpleNamespace(stdout=sources if args[-1] == "sources" else "", returncode=0)
+
+    monkeypatch.setattr(device_listing.subprocess, "run", run)
+
+    listed = device_listing.list_pulse_sources()
+
+    assert listed == [
+        {
+            "name": "alsa_input.usb-Blue-Mic.analog-stereo",
+            "description": "Blue USB Microphone",
+            "index": "10",
+            "monitor": "false",
+            "state": "IDLE",
+        },
+        {
+            "name": "alsa_output.virtual.monitor",
+            "description": "Monitor of Virtual Output",
+            "index": "11",
+            "monitor": "true",
+            "state": "SUSPENDED",
+        },
+    ]
+    assert [s["name"] for s in device_listing.list_pulse_sources(include_monitors=False)] == [
+        "alsa_input.usb-Blue-Mic.analog-stereo"
+    ]
+
+
+def test_linux_input_uses_current_pulse_sources_and_hides_monitors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    devices = [{"name": "stale ALSA ghost", "hostapi": 0, "max_input_channels": 2}]
+    monkeypatch.setattr(
+        device_listing,
+        "sounddevice",
+        lambda: SimpleNamespace(query_devices=lambda: devices),
+    )
+    monkeypatch.setattr(
+        device_listing,
+        "_pulse_sinks",
+        lambda: [
+            {"name": "real_sink", "description": "Real Speakers", "index": "1", "state": "IDLE"}
+        ],
+    )
+    monkeypatch.setattr(
+        device_listing,
+        "list_pulse_sources",
+        lambda *, include_monitors=True: [
+            {
+                "name": "real_source",
+                "description": "Real Microphone",
+                "index": "12",
+                "monitor": "false",
+            },
+            {
+                "name": "real_sink.monitor",
+                "description": "Monitor of Real Speakers",
+                "index": "13",
+                "monitor": "true",
+            },
+        ],
+    )
+
+    listed = device_listing.list_input_devices()
+
+    assert [(d["index"], d["name"], d["hostapi"]) for d in listed] == [
+        ("real_source", "Real Microphone", "PipeWire/PulseAudio")
+    ]
+
+
+def test_linux_output_does_not_mix_portaudio_alsa_nodes_into_pulse_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        device_listing,
+        "_pulse_sinks",
+        lambda: [
+            {"name": "real_sink", "description": "Real Speakers", "index": "1", "state": "IDLE"}
+        ],
+    )
+
+    listed = device_listing._linux_output_devices(
+        [_dev(1, "HDA Intel PCH: Analog (hw:0,0)"), _dev(2, "dmix")]
+    )
+
+    assert [(d["index"], d["name"]) for d in listed] == [("real_sink", "Real Speakers")]
+
+
+def test_pulse_auto_null_emergency_sink_is_hidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    sinks = """Sink #1
+\tName: auto_null
+\tDescription: Dummy Output
+Sink #2
+\tName: soundferry_virtual_sink
+\tDescription: SoundFerry Virtual Output
+"""
+
+    monkeypatch.setattr(
+        device_listing.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=sinks, returncode=0),
+    )
+
+    assert device_listing.list_pulse_sinks() == [
+        {
+            "name": "soundferry_virtual_sink",
+            "description": "SoundFerry Virtual Output",
+            "index": "2",
+            "state": "",
+        }
+    ]

@@ -44,7 +44,7 @@ def classify_device(name: str, device_id: Any = None) -> str:
         return "vb_capture"
     if re.search(r"voicemeeter\s+out\b", raw):
         return "vb_capture"
-    if "null" in raw:
+    if "null" in raw or "virtual" in raw or "虚拟" in raw:
         return "null_sink"
     if any(k in raw for k in ("mic", "microphone", "麦克风", "headset", "耳机麦")):
         return "microphone"
@@ -63,13 +63,17 @@ def format_device_label(role: Role, name: str, device_id: Any = None) -> str:
             return f"虚拟线缆捕获 · {short}"
         if kind == "microphone":
             return f"麦克风 · {short}"
-        return f"输入设备 · {short}"
+        if kind == "null_sink":
+            return f"虚拟输入 · {short}"
+        return f"麦克风/输入 · {short}"
 
     if role == "output":
         if kind in {"vb_to_game", "app_virtual"} or "cable input" in short.lower():
             return f"送进游戏麦克风 · {short}"
         if kind == "speaker":
             return f"本机扬声器/耳机 · {short}"
+        if kind == "null_sink":
+            return f"虚拟播放设备 · {short}"
         return f"播放设备 · {short}"
 
     # loopback / game capture

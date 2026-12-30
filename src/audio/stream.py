@@ -63,12 +63,24 @@ def _is_junk_device(name: str) -> bool:
 
 
 def list_audio_devices() -> AudioDeviceMap:
-    """列出所有可用的音频设备（过滤无用虚拟设备 + 补充 PipeWire 设备）"""
+    """List capture/playback endpoints visible in the active audio service.
+
+    On Linux, PipeWire/PulseAudio is authoritative whenever ``pactl`` is
+    reachable. PortAudio's ALSA graph is only a fallback because it contains
+    implementation nodes (``dmix``, ``hw:``, ``default`` and stale cards) that
+    are not selectable system devices.
+    """
+    result: AudioDeviceMap = {"input": [], "output": []}
+
+    if not IS_WINDOWS:
+        _add_pulse_devices(result, set())
+        if result["input"] or result["output"] or _pulse_server_available():
+            return result
+
     try:
         devices = sounddevice().query_devices()
     except AudioUnavailableError:
         devices = []  # Native loopbacks and named Pulse sources are independent.
-    result: AudioDeviceMap = {"input": [], "output": []}
 
     seen_names: set[str] = set()
     for idx, dev in enumerate(devices):
@@ -94,10 +106,6 @@ def list_audio_devices() -> AudioDeviceMap:
     if IS_WINDOWS:
         _add_windows_proc_exclude_device(result, seen_names)
         _add_windows_loopback_devices(result, seen_names)
-    else:
-        # 补充 PipeWire/PulseAudio 设备（ALSA 没枚举的）
-        _add_pulse_devices(result, seen_names)
-
     return result
 
 
@@ -178,54 +186,55 @@ def _pulse_friendly_name(pulse_name: str) -> str:
     return text.split(".")[-1].replace("alsa input ", "").replace("alsa output ", "").title()
 
 
-def _add_pulse_devices(result: AudioDeviceMap, seen: set[str]) -> None:
-    """从 PulseAudio/PipeWire 补充 PortAudio 未枚举的设备"""
-    import subprocess
-
+def _pulse_server_available() -> bool:
+    """Return whether pactl can reach an audio server."""
     try:
-        # 输入源
-        sources = subprocess.run(
-            ["pactl", "list", "short", "sources"], capture_output=True, text=True, timeout=3
-        )
-        for line in sources.stdout.splitlines():
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            name = parts[1]
-            if name.lower() in seen:
-                continue
-            result["input"].append(
-                {
-                    "id": name,  # PulseAudio 设备名直接作为 ID
-                    "name": f"{'🔁' if 'monitor' in name else '🎧'} {_pulse_friendly_name(name)}",
-                    "input_channels": 1,
-                    "output_channels": 0,
-                    "sample_rate": 16000,
-                }
-            )
+        completed = subprocess.run(["pactl", "info"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed is not None and getattr(completed, "returncode", 0) in (0, None)
 
-        # 输出
-        sinks = subprocess.run(
-            ["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=3
+
+def _add_pulse_devices(result: AudioDeviceMap, seen: set[str]) -> None:
+    """Add current PipeWire/PulseAudio endpoints, without ALSA implementation nodes."""
+    from src.audio.device_listing import list_pulse_sinks, list_pulse_sources
+
+    for source in list_pulse_sources(include_monitors=True):
+        name = source["name"]
+        if name.lower() in seen:
+            continue
+        is_monitor = source.get("monitor") == "true"
+        result["input"].append(
+            {
+                "id": name,
+                "name": source.get("description") or name,
+                "description": source.get("description") or name,
+                "input_channels": 2,
+                "output_channels": 0,
+                "sample_rate": 48000,
+                "backend": "pipewire-pulse",
+                "is_monitor": is_monitor,
+            }
         )
-        for line in sinks.stdout.splitlines():
-            parts = line.split()
-            if len(parts) < 2:
-                continue
-            name = parts[1]
-            if name.lower() in seen:
-                continue
-            result["output"].append(
-                {
-                    "id": name,
-                    "name": f"🔊 {_pulse_friendly_name(name)}",
-                    "input_channels": 0,
-                    "output_channels": 2,
-                    "sample_rate": 48000,
-                }
-            )
-    except Exception:
-        pass  # pactl 不可用时跳过
+        seen.add(name.lower())
+
+    for sink in list_pulse_sinks():
+        name = sink["name"]
+        if name.lower() in seen:
+            continue
+        result["output"].append(
+            {
+                "id": name,
+                "name": sink.get("description") or name,
+                "description": sink.get("description") or name,
+                "input_channels": 0,
+                "output_channels": 2,
+                "sample_rate": 48000,
+                "backend": "pipewire-pulse",
+                "is_monitor": False,
+            }
+        )
+        seen.add(name.lower())
 
 
 def find_device_by_name(name_pattern: str, kind: str = "output") -> int | str | None:
