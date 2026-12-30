@@ -44,6 +44,9 @@ dependencies = [
     "nvidia-ml-py>=12.0",
 ]
 
+[project.optional-dependencies]
+hymt = ["llama-cpp-python==0.3.38"]
+
 [dependency-groups]
 dev = [
     "pytest>=7.4",

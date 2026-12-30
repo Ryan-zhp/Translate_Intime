@@ -124,6 +124,25 @@ def test_platform_specific_output_and_hidden_imports(
     assert ("--icon" in command) is (windows and (build.ROOT / "assets/app_icon.ico").is_file())
 
 
+def test_linux_build_bundles_fcitx5_input_context(monkeypatch, tmp_path) -> None:
+    plugin = tmp_path / "libfcitx5platforminputcontextplugin.so"
+    bridge = tmp_path / "libFcitx5Qt6DBusAddons.so.1"
+    plugin.write_bytes(b"plugin")
+    bridge.write_bytes(b"bridge")
+    monkeypatch.setattr(
+        build,
+        "linux_input_method_binaries",
+        lambda: [(plugin, "PyQt6/Qt6/plugins/platforminputcontexts"), (bridge, ".")],
+    )
+    monkeypatch.setattr(build, "module_available", lambda _name: False)
+
+    command = build.build_command(debug=False, clean=False)
+    binaries = [command[i + 1] for i, arg in enumerate(command) if arg == "--add-binary"]
+
+    assert f"{plugin}{build.os.pathsep}PyQt6/Qt6/plugins/platforminputcontexts" in binaries
+    assert f"{bridge}{build.os.pathsep}." in binaries
+
+
 def test_windows_build_bundles_vc_runtime_next_to_the_exe(monkeypatch, tmp_path) -> None:
     dll = tmp_path / "msvcp140.dll"
     dll.write_bytes(b"dll")
@@ -146,3 +165,30 @@ def test_build_collects_sherpa_native_runtime(monkeypatch) -> None:
         command[index : index + 2] == ["--collect-all", "sherpa_onnx"]
         for index in range(len(command) - 1)
     )
+
+
+def test_hymt_build_syncs_extra_and_checks_native_import(monkeypatch):
+    commands = []
+    monkeypatch.setattr(build.shutil, "which", lambda name: name)
+    monkeypatch.setattr(build, "run", commands.append)
+    build.install_dependencies(hymt=True)
+    build.require_hymt()
+    assert commands[0][-2:] == ["--extra", "hymt"]
+    assert commands[1] == [build.sys.executable, "-c", "from llama_cpp import Llama"]
+    monkeypatch.setattr(build, "module_available", lambda name: name == "llama_cpp")
+    command = build.build_command(debug=False, clean=False)
+    assert command[command.index("--collect-all") + 1] == "llama_cpp"
+
+
+def test_linux_build_rejects_missing_hymt_before_cleanup(monkeypatch):
+    monkeypatch.setattr(build.sys, "platform", "linux")
+    monkeypatch.setattr(build.sys, "argv", ["build.py", "--clean"])
+    monkeypatch.setattr(build, "reexec_with_project_venv", lambda: None)
+    monkeypatch.setattr(build, "clean_outputs", lambda: pytest.fail("must retain previous build"))
+
+    def fail(command):
+        raise build.subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(build, "run", fail)
+    with pytest.raises(RuntimeError, match="Hy-MT"):
+        build.main()

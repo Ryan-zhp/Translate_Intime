@@ -436,7 +436,7 @@ class HyMtLocal:
         try:
             from llama_cpp import Llama
         except ImportError:
-            logger.warning("Hy-MT 需要 llama-cpp-python：pip install llama-cpp-python")
+            logger.warning("Hy-MT 运行库不可用（llama-cpp-python）")
             return False
         manifest = HYMT.get(self._repo_id)
         if manifest is None or self._filename != manifest.files[0].path:

@@ -134,7 +134,7 @@ def distribution_available(name: str) -> bool:
     return True
 
 
-def install_dependencies() -> None:
+def install_dependencies(*, hymt: bool = False) -> None:
     """Install the exact locked runtime and build dependencies."""
     lockfile = ROOT / "uv.lock"
     if not lockfile.is_file():
@@ -144,7 +144,18 @@ def install_dependencies() -> None:
         raise RuntimeError(
             "uv is required for reproducible builds. Install it from https://docs.astral.sh/uv/"
         )
-    run([uv, "sync", "--locked", "--group", "dev", "--active"])
+    command = [uv, "sync", "--locked", "--group", "dev", "--active"]
+    if hymt:
+        command.extend(["--extra", "hymt"])
+    run(command)
+
+
+def require_hymt() -> None:
+    """Check native libraries too, before removing any previous build."""
+    try:
+        run([sys.executable, "-c", "from llama_cpp import Llama"])
+    except subprocess.CalledProcessError as exc:
+        raise RuntimeError("Hy-MT runtime unavailable; run uv sync --extra hymt") from exc
 
 
 def validate_environment(*, allow_missing_pyinstaller: bool = False) -> None:
@@ -169,6 +180,37 @@ def clean_outputs() -> None:
 def _add_data(command: list[str], source: Path, destination: str) -> None:
     if source.exists():
         command.extend(["--add-data", f"{source}{os.pathsep}{destination}"])
+
+
+def linux_input_method_binaries() -> list[tuple[Path, str]]:
+    """Include the optional Fcitx5 Qt6 input-method plugin on Linux.
+
+    PyQt6 wheels ship the IBus and compose plugins, but not the distro-provided
+    Fcitx5 plugin. On Fcitx5 desktops ``QT_IM_MODULE=fcitx5`` would otherwise
+    leave every packaged QLineEdit/QTextEdit unable to receive Chinese input.
+    The plugin and its Qt6 DBus bridge are optional: builds on systems without
+    Fcitx5 keep the normal PyQt6 input-context set unchanged.
+    """
+    if not sys.platform.startswith("linux"):
+        return []
+    plugin_candidates = [
+        *Path("/usr/lib").glob(
+            "*/qt6/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so"
+        ),
+        Path("/usr/lib/qt6/plugins/platforminputcontexts/libfcitx5platforminputcontextplugin.so"),
+    ]
+    bridge_candidates = [
+        *Path("/usr/lib").glob("*/libFcitx5Qt6DBusAddons.so.1"),
+        Path("/usr/lib/libFcitx5Qt6DBusAddons.so.1"),
+    ]
+    plugin = next((path for path in plugin_candidates if path.is_file()), None)
+    bridge = next((path for path in bridge_candidates if path.is_file()), None)
+    if plugin is None or bridge is None:
+        return []
+    return [
+        (plugin, "PyQt6/Qt6/plugins/platforminputcontexts"),
+        (bridge, "."),
+    ]
 
 
 def msvc_runtime_dlls() -> list[Path]:
@@ -211,6 +253,9 @@ def build_command(*, debug: bool, clean: bool) -> list[str]:
     icon = ROOT / "assets" / "app_icon.ico"
     if _is_windows() and icon.is_file():
         command.extend(["--icon", str(icon)])
+    if sys.platform.startswith("linux"):
+        for source, destination in linux_input_method_binaries():
+            command.extend(["--add-binary", f"{source}{os.pathsep}{destination}"])
     if _is_windows():
         helper = ROOT / "build" / "SoundFerryCapture.exe"
         if helper.is_file():
@@ -260,6 +305,9 @@ def write_checksum(executable: Path) -> Path:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build the SoundFerry executable with PyInstaller")
+    parser.add_argument(
+        "--with-hymt", action="store_true", help="require the Hy-MT runtime (default on Linux)"
+    )
     parser.add_argument("--clean", action="store_true", help="remove old build outputs first")
     parser.add_argument("--debug", action="store_true", help="keep a console window for logs")
     parser.add_argument(
@@ -278,8 +326,11 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     reexec_with_project_venv()
     args = parse_args()
+    hymt = args.with_hymt or sys.platform.startswith("linux")
     if args.install_deps and not args.dry_run:
-        install_dependencies()
+        install_dependencies(hymt=hymt)
+    if hymt and not args.dry_run:
+        require_hymt()
     validate_environment(allow_missing_pyinstaller=args.dry_run)
 
     command = build_command(debug=args.debug, clean=args.clean)

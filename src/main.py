@@ -31,7 +31,41 @@ def _install_qt_translations(app: QApplication) -> None:
         app.installTranslator(translator)
 
 
+def _probe_hymt(model_id: str) -> int:
+    """Exercise the packaged native runtime with an existing model, without downloads."""
+    import time
+
+    from src.engines.pipeline.llm_mt import HyMtLocal, hymt_model
+    from src.utils import offline
+
+    model = hymt_model(model_id)
+    if model.id != model_id:
+        return 2
+    offline.enable()
+    mt = HyMtLocal(
+        repo_id=model.repo_id, filename=model.filename, device_preference="cpu", auto_download=False
+    )
+    mt.start()
+    try:
+        deadline = time.monotonic() + 120
+        while mt.warming_up and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not mt.configured:
+            return 1
+        text = mt.translate(
+            "There are two enemies behind the door.", source_lang="en", target_lang="zh"
+        )
+        if not text:
+            return 1
+        print(f"{model.id}: {text}")
+        return 0
+    finally:
+        mt.stop()
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--probe-hymt"]:
+        return _probe_hymt(sys.argv[2]) if len(sys.argv) == 3 else 2
     if sys.argv[1:] == ["--probe-portaudio"]:
         import sounddevice  # noqa: F401
 
