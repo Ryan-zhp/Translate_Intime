@@ -268,7 +268,7 @@ def test_exclusive_and_game_voice_conflict_in_both_start_orders(
     first, second = (OUT, IN) if mic_first else (IN, OUT)
     pipeline.start_channel(first, play_voice=True)
     original_player = pipeline._player
-    with pytest.raises(EngineLoadError, match="仅保留游戏字幕"):
+    with pytest.raises(EngineLoadError, match="仅保留同传字幕"):
         pipeline.start_channel(second, play_voice=True)
     assert pipeline._player is original_player
     assert pipeline.active_channels() == [first]

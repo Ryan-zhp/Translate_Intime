@@ -179,6 +179,7 @@ _SECTION_GROUPS: dict[str, tuple[str, ...]] = {
         "aec_enabled",
     ),
     "translation": (
+        "typed_preferences",
         "game_vocabulary",
         "hotwords",
         "glossary",

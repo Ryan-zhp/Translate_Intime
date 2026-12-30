@@ -19,7 +19,7 @@ def main() -> None:
 
     default = sc.default_speaker()
     print(f"默认输出: {default.name if default else '(无)'}")
-    print("\n可用于游戏声音捕获的 WASAPI loopback:")
+    print("\n可用作字幕音源的 WASAPI loopback:")
     for speaker in sc.all_speakers():
         print(f"  [Loopback] {speaker.name}")
         print(f"    id=wasapi_loopback:{speaker.name}")

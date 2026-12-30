@@ -51,7 +51,7 @@ class LocalProfile:
     def details(self) -> str:
         lines = []
         if self.game:
-            lines.append(f"游戏/视频：{_NAMES[self.game]}")
+            lines.append(f"同传字幕：{_NAMES[self.game]}")
         if self.mic:
             lines.append(f"麦克风：{_NAMES[self.mic]}")
         lines.append(f"翻译：{_NAMES[self.translation]}")

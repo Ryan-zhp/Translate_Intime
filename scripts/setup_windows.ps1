@@ -51,11 +51,11 @@ Write-Host ""
 Write-Host "[3/4] 音频捕获/虚拟音频说明..." -ForegroundColor Yellow
 
 Write-Host ""
-Write-Host "系统/游戏声音捕获:" -ForegroundColor Cyan
+Write-Host "同传字幕音源:" -ForegroundColor Cyan
 Write-Host "  默认使用 WASAPI loopback，可直接捕获扬声器/耳机输出。" -ForegroundColor Green
 Write-Host "  设置中选择 [Loopback] 开头的设备即可。" -ForegroundColor Green
 Write-Host ""
-Write-Host "如果你还需要把 TTS 输出到游戏麦克风，请手动安装虚拟音频驱动之一:" -ForegroundColor Cyan
+Write-Host "如果你还需要把 TTS 输出到目标应用的麦克风，请手动安装虚拟音频驱动之一:" -ForegroundColor Cyan
 Write-Host "  推荐: VB-Cable" -ForegroundColor White
 Write-Host "    下载: https://vb-audio.com/Cable/" -ForegroundColor Gray
 Write-Host ""
@@ -64,7 +64,7 @@ Write-Host "    下载: https://vb-audio.com/Voicemeeter/" -ForegroundColor Gray
 Write-Host ""
 Write-Host "安装后，系统中会出现以下虚拟设备:" -ForegroundColor Yellow
 Write-Host "  - CABLE Input (VB-Audio Virtual Cable)  → TTS输出设备" -ForegroundColor Green
-Write-Host "  - CABLE Output (VB-Audio Virtual Cable) → 游戏声音捕获" -ForegroundColor Green
+Write-Host "  - CABLE Output (VB-Audio Virtual Cable) → 目标应用的麦克风" -ForegroundColor Green
 
 $response = Read-Host "是否需要安装/已安装虚拟音频驱动？仅捕获系统声音可输入 n (y/n)"
 if ($response -ne "y") {
@@ -101,8 +101,8 @@ Write-Host "   python run.py" -ForegroundColor Gray
 Write-Host ""
 Write-Host "3. 音频设备配置（设置对话框）:" -ForegroundColor White
 Write-Host "   - 麦克风: 你的物理麦克风" -ForegroundColor Green
-Write-Host "   - 游戏声音捕获: [Loopback] 你的扬声器/耳机" -ForegroundColor Green
-Write-Host "   - TTS输出设备: 系统默认扬声器，或 CABLE Input（要送进游戏麦克风时）" -ForegroundColor Green
+Write-Host "   - 字幕音源: [Loopback] 你的扬声器/耳机" -ForegroundColor Green
+Write-Host "   - TTS输出设备: 系统默认扬声器，或 CABLE Input（要送进目标应用的麦克风时）" -ForegroundColor Green
 Write-Host ""
-Write-Host "4. 若使用 VB-Cable 输出到游戏，请在游戏中设置麦克风为 CABLE Input" -ForegroundColor White
+Write-Host "4. 若使用 VB-Cable，请在目标应用中设置麦克风为 CABLE Output" -ForegroundColor White
 Write-Host "============================================" -ForegroundColor Cyan

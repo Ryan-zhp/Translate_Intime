@@ -67,8 +67,8 @@ else
         sink_properties=device.description=Translator_Virtual_Speaker
 
     echo "✅ 虚拟扬声器已创建: translator_virtual_sink"
-    echo "   - 用于: TTS合成语音输出 → 游戏麦克风输入"
-    echo "   - Monitor源: translator_virtual_sink.monitor (捕获游戏声音)"
+    echo "   - 用于: TTS合成语音输出 → 目标应用的麦克风输入"
+    echo "   - Monitor源: translator_virtual_sink.monitor (目标应用的麦克风)"
 fi
 
 # 列出音频设备
@@ -101,10 +101,10 @@ echo ""
 echo "3. 启动应用:"
 echo "   python run.py"
 echo ""
-echo "4. 在"设置 -> 音频设备"中配置:"
+echo "4. 在「同传字幕」和「麦克风翻译」中配置:"
 echo "   - 麦克风: 你的物理麦克风"
-echo "   - 游戏声音捕获: translator_virtual_sink.monitor"
+echo "   - 字幕音源: 实际扬声器或耳机的 monitor"
 echo "   - TTS输出设备: translator_virtual_sink"
 echo ""
-echo "5. 在游戏中设置麦克风输入为: translator_virtual_sink"
+echo "5. 在目标应用中设置麦克风输入为: translator_virtual_sink.monitor"
 echo "============================================"

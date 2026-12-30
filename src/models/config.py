@@ -198,6 +198,36 @@ class QuickPhraseSettings(BaseModel):
         return None
 
 
+class SavedTranslation(BaseModel):
+    """One explicit, direction-specific correction, never an ASR or cloud glossary."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, str_min_length=1, frozen=True)
+    source: str
+    target: str
+    original: str
+    translation: str
+
+    @staticmethod
+    def key_for(source: str, target: str, text: str) -> tuple[str, str, str]:
+        # Keep questions, negations, names and numbers distinct. A trailing full
+        # stop or exclamation mark doesn't require saving another translation.
+        normalized = " ".join(text.split())
+        return source, target, normalized.rstrip("。.!！ ") or normalized
+
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return self.key_for(self.source, self.target, self.original)
+
+
+class TypedPreferences(BaseModel):
+    style: Literal["natural", "standard"] = "natural"
+    saved: list[SavedTranslation] = Field(default_factory=list)
+
+    def lookup(self, source: str, target: str, text: str) -> str | None:
+        key = SavedTranslation.key_for(source, target, text)
+        return next((entry.translation for entry in self.saved if entry.key == key), None)
+
+
 class AppConfigModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -310,6 +340,7 @@ class AppConfigModel(BaseModel):
     economy_utterance_soft_split_quiet_ms: int = Field(default=280, ge=50, le=2000)
     economy_utterance_tail_rms: float = Field(default=0.003, ge=0.0005, le=0.05)
 
+    typed_preferences: TypedPreferences = Field(default_factory=TypedPreferences)
     game_vocabulary: str = ""
     hotwords: list[str] = Field(default_factory=list)
     glossary: dict[str, str] = Field(default_factory=dict)

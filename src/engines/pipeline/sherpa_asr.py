@@ -95,7 +95,7 @@ _MODEL_REGISTRY: dict[str, dict[str, Any]] = {
 
 # ---- Offline 模型注册表 --------------------------------------------------
 # SenseVoice (达摩院 FunASR): 多语言 (中英日韩粤), 噪声鲁棒, 自带标点和大小写.
-# 使用 OfflineRecognizer, 需整段送入, 延迟略高于流式但对游戏实况识别更准.
+# 使用 OfflineRecognizer, 需整段送入, 延迟略高于流式但对实时解说识别更准.
 
 _OFFLINE_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17": {
@@ -104,7 +104,7 @@ _OFFLINE_MODEL_REGISTRY: dict[str, dict[str, Any]] = {
         "download_mb": 240,
         "ram_mb": 600,
         "quality": "优秀，噪声鲁棒，自带标点大小写",
-        "note": "推荐游戏实况：多语言，对 BGM/音效抗干扰",
+        "note": "适合实时字幕：多语言，对 BGM/音效抗干扰",
         "recommended": True,
         "repo": "csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
         "files": {
@@ -304,7 +304,7 @@ def _trim_trailing_silence(samples: np.ndarray, sample_rate: int) -> np.ndarray:
 #   - 纯标点 → 过滤
 #   - 实质字符 < 2 → 过滤 (如 "F." "啊.")
 #   - 单个英文单词 (无空格) 且 ≤4 字符 → 过滤 (如 "The." "No." "Yeah.")
-#     游戏噪点常是这种孤立短词; 真实语音至少是一个短语
+#     背景噪点常是这种孤立短词; 真实语音至少是一个短语
 #     例外: _SHORT_UTTERANCES 里的疑问词/应答/口令单独成句也有意义 (如 "Why?")
 #   - 中文 ≥2 字 → 保留 (中文信息密度高, "你好" "谢谢" 都是有效输出)
 _PUNCT_ONLY_PATTERN = re.compile(r"^[\s。！？.!?，,、；;：:~～…—\-]+$")
@@ -364,7 +364,7 @@ def _audible_callout(text: str, samples: np.ndarray) -> bool:
 def _is_meaningless_output(text: str) -> bool:
     """判断 ASR 输出是否无意义 (纯标点 / 单字符 / 孤立短词).
 
-    过滤游戏 BGM 段的噪点输出: "." "F." "No." "The." "Yeah." 等.
+    过滤背景音乐 段的噪点输出: "." "F." "No." "The." "Yeah." 等.
     保留有效短输出: "你好" "Hello world" "谢谢" 等.
     """
     if not text:

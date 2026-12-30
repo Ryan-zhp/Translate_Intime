@@ -125,6 +125,7 @@ from src.models.config import (
     HotkeyConfig,
     QuickPhraseSettings,
     ThemeKey,
+    TypedPreferences,
     normalize_theme_key,
 )
 from src.models.enums import Direction
@@ -203,7 +204,7 @@ _LANG_LABELS = [
     ("한국어 ko", "ko"),
 ]
 
-_PAGE_TITLES = ("游戏字幕", "麦克风翻译", "音乐播放", "设置", "文本翻译", "翻译记录", "常用语")
+_PAGE_TITLES = ("同传字幕", "麦克风翻译", "音乐播放", "设置", "文本翻译", "翻译记录", "常用语")
 _PAGE_TYPED = 4
 _PAGE_TRANSCRIPTS = 5
 _PAGE_PHRASES = 6
@@ -381,7 +382,6 @@ class MainWindow(QMainWindow):
         self._pack_remain_text = "剩余：未查询"
         self._lang_signals_wired = False
         self._current_tab_index = 0
-        self._typed_languages_set = False
         self._model_idle_since: float | None = None
         self._warming_local = False
         self._model_loading_names: tuple[str, ...] = ()
@@ -631,7 +631,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(16, 14, 16, 14)
         layout.setSpacing(10)
 
-        self._chk_enable_game = QCheckBox("启用游戏字幕")
+        self._chk_enable_game = QCheckBox("启用同传字幕")
         self._chk_enable_game.setToolTip("允许配置和启动此通道，不会自动开始采集。")
         layout.addWidget(self._chk_enable_game, 0, Qt.AlignmentFlag.AlignLeft)
 
@@ -662,20 +662,20 @@ class MainWindow(QMainWindow):
         lb_lay.setSpacing(4)
         self._chk_advanced = QCheckBox("全部设备")
         self._chk_advanced.setToolTip(
-            "「游戏声音」列表中也显示虚拟线缆捕获源（CABLE Output 等）。\n"
+            "「字幕音源」列表中也显示虚拟线缆捕获源（CABLE Output 等）。\n"
             "一般不需要：选错会把自己的译文再翻译一遍。"
         )
         self._chk_advanced.toggled.connect(self._on_advanced_toggled)
 
         source_header = QHBoxLayout()
-        source_header.addWidget(self._field_label("游戏声音"))
+        source_header.addWidget(self._field_label("字幕音源"))
         source_header.addStretch()
         source_header.addWidget(self._chk_advanced)
         lb_lay.addLayout(source_header)
         self._cmb_loopback = QComboBox()
         self._prep_combo(self._cmb_loopback)
         self._cmb_loopback.setToolTip(
-            "选择要翻译的游戏/系统声音来源。\n"
+            "选择要翻译的音源。\n"
             "Linux：选带「系统声音回采 / monitor」的项\n"
             "Windows：选「系统正在播放的声音 / Loopback」\n"
             "不要选 CABLE Output（会与同传虚拟线冲突）"
@@ -758,13 +758,13 @@ class MainWindow(QMainWindow):
         self._cmb_output.setToolTip(
             "翻译后的语音从哪里播放。\n"
             "只自己听：选耳机/扬声器\n"
-            "让游戏里队友听到：选虚拟声卡（如 CABLE Input / translator_virtual_sink）"
+            "让对方听到：选虚拟声卡（如 CABLE Input / translator_virtual_sink）"
         )
         out_lay.addWidget(self._cmb_output)
         self._cmb_monitor = QComboBox()
         self._prep_combo(self._cmb_monitor)
         self._cmb_monitor.setToolTip(
-            "仅监听自己的译文。主输出须为虚拟声卡，耳返请选择耳机，不能与游戏回采共用。"
+            "仅监听自己的译文。主输出须为虚拟声卡，耳返请选择耳机，不能与字幕回采共用。"
         )
         out_lay.addWidget(self._cmb_monitor)
         form.addWidget(self._output_row)
@@ -888,7 +888,7 @@ class MainWindow(QMainWindow):
         self._cmb_music_mode.addItem("按住按键播放（松开即停）", "hold")
         self._cmb_music_mode.setToolTip(
             "按住按键播放：按住设定的按键开始播放当前曲目（没选则第一首），松开立即停止；"
-            "游戏在前台时也有效，按键照常传给游戏"
+            "其他应用在前台时也有效，按键照常传给当前应用"
         )
         mode_row.addWidget(self._cmb_music_mode, 1)
         layout.addLayout(mode_row)
@@ -1337,7 +1337,7 @@ class MainWindow(QMainWindow):
         self._cmb_asr_backend.addItem("云端 · 豆包极速识别（火山）", "doubao_flash")
         self._cmb_asr_backend.setToolTip(
             "Live Captions：Windows 11 22H2+ 系统级识别，零占用；\n"
-            "离线模型：在「本地模型」页为麦克风/游戏分别选模型；\n"
+            "离线模型：在「本地模型」页为麦克风/同传字幕分别选模型；\n"
             "Fun-ASR / Qwen3-ASR-Flash：需 DashScope API Key；\n"
             "豆包极速识别：复用火山 API Key，中文与热词效果最好。"
         )
@@ -1353,7 +1353,7 @@ class MainWindow(QMainWindow):
         self._cmb_mt_backend.addItem("自动 · 可联网（NLLB → Argos → MyMemory）", "auto")
         self._cmb_mt_backend.setToolTip(
             "本地翻译失败不会向在线服务发送文本；自动模式可能将文本发送至 MyMemory。\n"
-            "仅限翻译环节，语音识别、合成和打字翻译另计。\n"
+            "同传和文本翻译共用此设置，语音识别、合成另计。\n"
             "LLM：DeepSeek / 通义 / Ollama / LM Studio 等，带上下文与术语表，失败回退 NLLB；\n"
             "Hy-MT：使用本地混元模型，可在「本地模型」切换型号。\n"
             "保存后重新开启通道生效。"
@@ -1399,18 +1399,18 @@ class MainWindow(QMainWindow):
 
         from src.utils.hotword_files import game_vocabularies
 
-        layout = self._settings_card(page, "游戏词表")
+        layout = self._settings_card(page, "场景词表")
         self._game_vocabularies = game_vocabularies()
         self._cmb_game_vocabulary = QComboBox()
         self._prep_combo(self._cmb_game_vocabulary)
         self._cmb_game_vocabulary.addItem("不使用内置词表", "")
         for game in self._game_vocabularies:
             self._cmb_game_vocabulary.addItem(game.replace("_", " "), game)
-        self._cmb_game_vocabulary.setToolTip("根据翻译方向使用游戏术语。自定义译法优先。")
+        self._cmb_game_vocabulary.setToolTip("根据翻译方向使用场景术语。自定义译法优先。")
         self._btn_corpus = QPushButton("自定义词条")
         self._btn_corpus.setObjectName("ghostButton")
         self._btn_corpus.clicked.connect(self._on_edit_corpus)
-        self._form_row(layout, "游戏", self._cmb_game_vocabulary, self._btn_corpus)
+        self._form_row(layout, "场景", self._cmb_game_vocabulary, self._btn_corpus)
         self._lbl_corpus = QLabel()
         self._lbl_corpus.setObjectName("fieldLabel")
         layout.addWidget(self._lbl_corpus)
@@ -1472,7 +1472,7 @@ class MainWindow(QMainWindow):
         layout.addLayout(style_row)
         self._refresh_color_buttons()
         self._chk_show_original = QCheckBox("浮层显示原文")
-        self._chk_subtitle_merged = QCheckBox("麦克风和游戏合并为一个浮层")
+        self._chk_subtitle_merged = QCheckBox("麦克风和同传字幕合并为一个浮层")
         self._chk_subtitle_merged.setChecked(True)
         self._chk_subtitle_merged.setToolTip("两路同时显示时标出「我」和「对方」")
         self._chk_subtitle_auto_hide = QCheckBox("无新字幕时自动隐藏")
@@ -1511,7 +1511,7 @@ class MainWindow(QMainWindow):
             "一键设置 VAD 送流策略：\n"
             "质量优先：尽量多送音频\n"
             "均衡：推荐\n"
-            "省额度：更严门控，游戏通道也开 VAD\n"
+            "省额度：更严门控，字幕通道也开 VAD\n"
             "低延迟：更短挂起"
         )
         self._cmb_quality.currentIndexChanged.connect(self._on_quality_preset_changed)
@@ -1532,7 +1532,7 @@ class MainWindow(QMainWindow):
         mixer = "Windows 音量合成器" if is_windows else "PulseAudio / PipeWire（pactl）"
         self._cmb_original_audio.setToolTip(
             f"播放译文语音时，按应用压低或静音其他声音（{mixer}），播完自动恢复。\n"
-            "需开启麦克风/游戏「语音输出」才生效。"
+            "需开启麦克风/同传字幕「语音输出」才生效。"
         )
         if not is_windows and shutil.which("pactl") is None:
             self._cmb_original_audio.setToolTip("未找到 pactl，Linux 上的原文闪避不可用")
@@ -1563,15 +1563,15 @@ class MainWindow(QMainWindow):
             "自动和设备模式捕获输出设备混音；指定应用只采集主界面所选来源，断开后不会切到混音。"
         )
         self._cmb_capture_backend.currentIndexChanged.connect(self._sync_application_mode)
-        self._form_row(layout, "游戏捕获", self._cmb_capture_backend)
+        self._form_row(layout, "字幕捕获", self._cmb_capture_backend)
 
         layout = self._disclosure(layout, "audio", "高级声音设置")
         self._chk_vad = QCheckBox("麦克风 VAD")
         self._chk_vad.setChecked(True)
         self._chk_vad.setToolTip("仅作用于麦克风通道。静音/空噪不送识别，减少幻觉。")
-        self._chk_vad_game = QCheckBox("游戏/视频 VAD")
+        self._chk_vad_game = QCheckBox("同传字幕 VAD")
         self._chk_vad_game.setChecked(True)
-        self._chk_vad_game.setToolTip("作用于游戏字幕通道。默认优先 Silero，空噪较多时建议开启。")
+        self._chk_vad_game.setToolTip("作用于同传字幕通道。默认优先 Silero，空噪较多时建议开启。")
         self._chk_aec = QCheckBox("软件回声消除")
         self._chk_aec.setChecked(True)
         self._chk_aec.setToolTip(
@@ -1588,7 +1588,7 @@ class MainWindow(QMainWindow):
         self._prep_combo(self._cmb_vad_sens)
         self._cmb_game_vad_sens = QComboBox()
         self._prep_combo(self._cmb_game_vad_sens)
-        self._cmb_game_vad_sens.setAccessibleName("游戏声灵敏度")
+        self._cmb_game_vad_sens.setAccessibleName("字幕音源灵敏度")
         self._cmb_game_vad_sens.addItem("跟随麦克风", "")
         for combo in (self._cmb_vad_sens, self._cmb_game_vad_sens):
             combo.addItem("宽松", "low")
@@ -1607,12 +1607,12 @@ class MainWindow(QMainWindow):
         row.addWidget(self._field_label("检测后端"))
         row.addWidget(self._cmb_vad_backend, 1)
         self._spn_game_preroll = QSpinBox()
-        self._spn_game_preroll.setAccessibleName("游戏声预留音频（毫秒）")
+        self._spn_game_preroll.setAccessibleName("字幕音源预留音频（毫秒）")
         self._spn_game_preroll.setRange(-1, 2000)
         self._spn_game_preroll.setSpecialValueText("自动")
         self._spn_game_preroll.setSuffix(" ms")
-        self._spn_game_preroll.setToolTip("检测到人声时，补回开口前的游戏音频。")
-        row = self._form_row(layout, "游戏声灵敏度", self._cmb_game_vad_sens)
+        self._spn_game_preroll.setToolTip("检测到人声时，补回开口前的音源片段。")
+        row = self._form_row(layout, "字幕音源灵敏度", self._cmb_game_vad_sens)
         row.addWidget(self._field_label("预留音频"))
         row.addWidget(self._spn_game_preroll, 1)
         for control in (self._cmb_game_vad_sens, self._spn_game_preroll):
@@ -1846,7 +1846,7 @@ class MainWindow(QMainWindow):
         self._asr_rows: dict[str, ModelSourceRow] = {}
         self._asr_labels: dict[str, QLabel] = {}
         for field, label_text, language in (
-            ("economy_asr_game_model", "游戏/视频", self._cmb_game_source),
+            ("economy_asr_game_model", "同传字幕", self._cmb_game_source),
             ("economy_asr_mic_model", "麦克风", self._cmb_mic_source),
         ):
             combo = QComboBox()
@@ -2315,7 +2315,7 @@ class MainWindow(QMainWindow):
         for field, label in getattr(self, "_asr_labels", {}).items():
             is_mic = field == "economy_asr_mic_model"
             active = mic if is_mic else game
-            title = "麦克风" if is_mic else "游戏/视频"
+            title = "麦克风" if is_mic else "同传字幕"
             label.setText(title if active else f"{title} · 停用")
             self._asr_rows[field].set_active(active)
         usage = {
@@ -2518,13 +2518,6 @@ class MainWindow(QMainWindow):
         self._page_title.setText(_PAGE_TITLES[index])
         if index == _PAGE_TRANSCRIPTS:
             self._transcript_panel.set_log_dir(resolve_log_dir(self._config.log_dir))
-        elif index == _PAGE_TYPED and not self._typed_languages_set:
-            # Same direction as the mic channel (you type what you would say).
-            self._typed_languages_set = True
-            self._typed_panel.set_languages(
-                self._cmb_mic_source.currentData() or "zh",
-                self._cmb_mic_target.currentData() or "en",
-            )
         button = self._nav_group_buttons.button(index)
         if button is not None:
             button.setChecked(True)
@@ -2618,9 +2611,9 @@ class MainWindow(QMainWindow):
             self._add_device_item(self._cmb_output, label, idx, out_names.get(idx, ""))
         self._cmb_output.setToolTip(
             role_hint("output")
-            + "\n队友听翻译：选 CABLE Input 或 Voicemeeter Input（需安装虚拟声卡）"
+            + "\n向对方发送译音：选 CABLE Input 或 Voicemeeter Input（需安装虚拟声卡）"
         )
-        # ---- 游戏声音捕获：优先真实 loopback，虚拟线缆放最后（或高级才见） ----
+        # ---- 字幕音源捕获：优先真实 loopback，虚拟线缆放最后（或高级才见） ----
         self._cmb_loopback.clear()
         self._cmb_loopback.addItem(role_default_label("loopback"), None)
         preferred: list[tuple[Any, str]] = []
@@ -3303,7 +3296,8 @@ class MainWindow(QMainWindow):
                 }
                 save_config(updated, clear_secret_fields=cleared)
             self._config = updated
-            self._hotkeys_draft = None
+            if self._hotkeys_draft == updated.hotkeys:
+                self._hotkeys_draft = None
             if apply:
                 self._apply_saved_changes(previous)
             self._update_save_button()
@@ -3882,16 +3876,19 @@ class MainWindow(QMainWindow):
             "（点「保存」后生效，运行中的通道需重新开启）"
         )
 
+    def _save_typed_preferences(self, preferences: TypedPreferences) -> bool:
+        updated = merge_config_updates(self._config, typed_preferences=preferences)
+        return self._commit_config(updated)
+
     def _build_typed_page(self) -> QFrame:
         from src.gui.typed_panel import TypedTranslatePanel
 
         card = self._card()
         layout = QVBoxLayout(card)
         layout.setContentsMargins(16, 14, 16, 14)
-        self._typed_panel = TypedTranslatePanel()
-        if offline.enabled():
-            self._typed_panel.setDisabled(True)
-            layout.addWidget(QLabel("离线模式已停用在线打字翻译和朗读。"))
+        self._typed_panel = TypedTranslatePanel(
+            config_provider=lambda: self._config, save_preferences=self._save_typed_preferences
+        )
         self._typed_panel.translated.connect(self._persist_typed_translation)
         layout.addWidget(self._typed_panel)
         return card
@@ -4223,7 +4220,7 @@ class MainWindow(QMainWindow):
         self._apply_advanced_visibility()
         self._repopulate_devices_keeping_selection()
         self._append_log(
-            "游戏声音列表已显示虚拟线缆捕获源" if checked else "游戏声音列表已隐藏虚拟线缆捕获源"
+            "字幕音源列表已显示虚拟线缆捕获源" if checked else "字幕音源列表已隐藏虚拟线缆捕获源"
         )
 
     def _apply_advanced_visibility(self) -> None:
@@ -4356,7 +4353,7 @@ class MainWindow(QMainWindow):
         if str(alt) == str(lb):
             return
         self._select_combo_data(self._cmb_loopback, alt)
-        self._append_log("已自动避让：游戏声音改选系统 Loopback，避免与同传虚拟线冲突")
+        self._append_log("已自动避让：字幕音源改选系统 Loopback，避免与同传虚拟线冲突")
         show_toast("已自动避开虚拟线冲突")
 
     def _validate_devices_for_start(self, channel: Literal["mic", "game"]) -> bool:
@@ -4372,7 +4369,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "未选择应用",
-                "请在游戏声音处刷新应用，选择正在播放的来源。不会自动改用系统混音。",
+                "请在字幕音源处刷新应用，选择正在播放的来源。不会自动改用系统混音。",
             )
             return False
         missing = self._missing_devices(channel)
@@ -4443,7 +4440,7 @@ class MainWindow(QMainWindow):
         if not hk.enabled:
             self._append_log("快捷键已关闭")
         elif global_ok:
-            self._append_log("全局快捷键已启用（游戏前台也可触发）")
+            self._append_log("全局快捷键已启用（其他应用在前台时也可触发）")
         else:
             detail = self._hotkeys.last_error or "pynput 不可用"
             self._append_log(f"全局快捷键不可用，已启用窗口内快捷键。{detail}")
@@ -4829,7 +4826,7 @@ class MainWindow(QMainWindow):
         play_voice = (
             self._config.play_mic_voice if channel == "mic" else self._config.play_game_voice
         )
-        label = "麦克风" if channel == "mic" else "游戏字幕"
+        label = "麦克风" if channel == "mic" else "同传字幕"
 
         self._progress.setVisible(True)
         self._progress.setRange(0, 0)
@@ -4839,7 +4836,7 @@ class MainWindow(QMainWindow):
         source = "指定应用" if app_mode else repr(self._config.loopback_device)
         self._append_log(
             f"设备: mic={self._config.input_device!r}, "
-            f"游戏声音={source}, "
+            f"字幕音源={source}, "
             f"out={self._config.output_device!r}"
         )
 
@@ -4875,7 +4872,7 @@ class MainWindow(QMainWindow):
         reason: str,
         error: Exception | None,
     ) -> None:
-        label = "麦克风" if channel == "mic" else "游戏字幕"
+        label = "麦克风" if channel == "mic" else "同传字幕"
         if error is not None:
             if channel == "mic":
                 self._disarm_mic()
@@ -4922,7 +4919,7 @@ class MainWindow(QMainWindow):
         if self._pipeline is None:
             return
         direction = Direction.OUTBOUND if channel == "mic" else Direction.INBOUND
-        label = "麦克风" if channel == "mic" else "游戏字幕"
+        label = "麦克风" if channel == "mic" else "同传字幕"
         # A busy channel may be mid-start; queue the stop behind it.
         if not self._pipeline.is_channel_active(direction) and channel not in self._channel_busy:
             self._append_log(f"{label}通道本来就未运行")
@@ -5198,7 +5195,7 @@ class MainWindow(QMainWindow):
 
     def _restore_status_label(self) -> None:
         active = self._pipeline.active_channels() if self._pipeline else []
-        labels = {Direction.INBOUND: "游戏字幕", Direction.OUTBOUND: "麦克风"}
+        labels = {Direction.INBOUND: "同传字幕", Direction.OUTBOUND: "麦克风"}
         self._status_label.setText(
             " · ".join(labels[d] for d in active) + "运行中" if active else "空闲"
         )
@@ -5597,9 +5594,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(
                 self,
                 "音乐回灌风险",
-                "音乐输出与游戏字幕捕获共用同一虚拟线或扬声器 Loopback，"
+                "音乐输出与同传字幕捕获共用同一虚拟线或扬声器 Loopback，"
                 "会被再次识别。\n\n"
-                "请把游戏捕获改成「指定应用」并选择游戏，或将音乐输出到其他设备。",
+                "请把字幕捕获改成「指定应用」并选择目标应用，或将音乐输出到其他设备。",
             )
             return False
         self._music.set_device(out)

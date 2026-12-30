@@ -275,3 +275,41 @@ def test_hymt_rejects_truncated_existing_files_before_native_load(monkeypatch, t
     mt.model_path.write_bytes(b"incomplete")
     assert not mt._load()
     load.assert_not_called()
+
+
+def test_hymt_chat_style_does_not_depend_on_keywords() -> None:
+    for text in ["这波队友没跟上，我先撤了", "终于说服了他", "明天下午三点开会"]:
+        for target in ["en", "ja", "ko", "ru"]:
+            prompt = hymt_prompt(text, target, typed_chat=True)
+            assert "natural, concise spoken" in prompt and prompt.endswith("\n" + text)
+            assert "without adding profanity or insults" in prompt
+            assert prompt != hymt_prompt(text, target)
+    assert "中文口语" in hymt_prompt("Don't worry", "zh", typed_chat=True)
+
+
+def test_hymt_style_is_scoped_to_typed_translation(monkeypatch) -> None:
+    from src.engines.pipeline import engine
+
+    cfg = AppConfigModel(economy_mt_backend="hymt", economy_mt_cache_size=0)
+    for is_offline in (True, False):
+        monkeypatch.setattr(engine.offline, "enabled", lambda offline=is_offline: offline)
+        for style in ("standard", "natural"):
+            cfg.typed_preferences.style = style
+            for typed in (True, False):
+                mt = engine.build_economy_mt(cfg, typed_chat=typed)
+                local = mt if is_offline else mt._primary
+                assert local._typed_chat == (typed and style == "natural")
+
+
+def test_typed_llm_does_not_treat_text_as_asr() -> None:
+    options = {"base_url": "https://llm.example/v1", "model": "chat"}
+    voice = ChatCompletionMt(**options)
+    typed = ChatCompletionMt(**options, typed_chat=True)
+    original = "这波真的有点离谱"
+    messages = typed._messages(original, "zh", "en")
+    assert "speech recognition" not in messages[0]["content"]
+    assert "tone" in messages[0]["content"] and messages[-1]["content"] == original
+    assert "speech recognition" in voice._messages(original, "zh", "en")[0]["content"]
+    standard = ChatCompletionMt(**options, typed_chat=True, standard=True)
+    instruction = standard._messages(original, "zh", "en")[0]["content"]
+    assert "standard English" in instruction and "speech recognition" not in instruction

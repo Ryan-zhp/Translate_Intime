@@ -266,7 +266,7 @@ def test_setup_shows_only_relevant_warnings_and_no_success_toast(panel):
     d.scene.setCurrentIndex(1)
     d.next.click()
     assert d.pages.height() > compact_height
-    assert "队友" in d.route.text() and "不保存" in d.route.text()
+    assert "对方" in d.route.text() and "不保存" in d.route.text()
     assert not d.next.isEnabled()
     d.mic.setCurrentIndex(1)
     assert d.feedback.isHidden()

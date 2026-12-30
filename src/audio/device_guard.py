@@ -60,20 +60,20 @@ class VbCableReport:
             "虚拟声卡链路检测",
             "",
             f"CABLE Input（译文应播到这里）：{'✓ ' + self.cable_input_name if self.has_cable_input else '✗ 未找到'}",
-            f"CABLE Output（游戏麦克风应选这个）：{'✓ ' + self.cable_output_name if self.has_cable_output else '✗ 未找到'}",
+            f"CABLE Output（目标应用的麦克风应选这个）：{'✓ ' + self.cable_output_name if self.has_cable_output else '✗ 未找到'}",
             "",
         ]
         if self.ok:
             lines.append("链路完整。推荐：")
-            lines.append("真实麦克风 → 本应用 → CABLE Input → CABLE Output → 游戏/Discord 麦克风")
-            lines.append("游戏字幕捕获请选「系统扬声器 Loopback」，不要选 CABLE Output。")
+            lines.append("真实麦克风 → 本应用 → CABLE Input → CABLE Output → 目标应用的麦克风")
+            lines.append("同传字幕捕获请选「系统扬声器 Loopback」，不要选 CABLE Output。")
         else:
             if IS_WINDOWS:
                 lines.append("未检测到完整 VB-Cable。请安装：https://vb-audio.com/Cable/")
                 lines.append("安装后重启应用再点「检测虚拟声卡」。")
             else:
                 lines.append("Linux 可用 Pulse/PipeWire 虚拟 sink 代替；译文输出到虚拟 sink，")
-                lines.append("游戏麦克风用其 monitor；字幕捕获用真实扬声器的 monitor。")
+                lines.append("目标应用的麦克风用其 monitor；字幕捕获用真实扬声器的 monitor。")
         if self.notes:
             lines.append("")
             lines.extend(self.notes)
@@ -397,9 +397,9 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "error",
-                    "游戏字幕正在捕获虚拟声卡，与同传输出共用一条虚拟线，"
-                    "会把译文再识别成字幕。请把「游戏声音」改成系统扬声器 Loopback，"
-                    "或先停游戏字幕。",
+                    "同传字幕正在捕获虚拟声卡，与同传输出共用一条虚拟线，"
+                    "会把译文再识别成字幕。请把「字幕音源」改成系统扬声器 Loopback，"
+                    "或先停同传字幕。",
                 )
             )
         if (
@@ -410,7 +410,7 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "error",
-                    "译文输出设备与游戏捕获源是同一设备，必现回灌。请分开选择。",
+                    "译文输出设备与字幕音源是同一设备，必现回灌。请分开选择。",
                 )
             )
         if (
@@ -426,7 +426,7 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "error",
-                    "麦克风译文正在播到游戏字幕捕获的同一扬声器/耳机 Loopback，"
+                    "麦克风译文正在播到同传字幕捕获的同一扬声器/耳机 Loopback，"
                     "会被再次识别。请把译文输出到 CABLE Input / 另一设备。",
                 )
             )
@@ -440,7 +440,7 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "error",
-                    "已开启译文语音但输出设备为默认，同时游戏字幕使用经典 Loopback。"
+                    "已开启译文语音但输出设备为默认，同时同传字幕使用经典 Loopback。"
                     "默认扬声器很可能被再次捕获。请明确选择 CABLE Input / 另一只设备，"
                     "经典 Loopback 不能排除本应用。",
                 )
@@ -450,14 +450,14 @@ def validate_channel_devices(
                 DeviceIssue(
                     "warn",
                     "已开语音输出但未指定设备。建议安装 VB-Cable 并选 CABLE Input，"
-                    "游戏麦克风选 CABLE Output。",
+                    "目标应用的麦克风选 CABLE Output。",
                 )
             )
         elif play_mic_voice and output_name and not is_vb_cable_input(output_name, output_device):
             issues.append(
                 DeviceIssue(
                     "info",
-                    "译文输出不是 CABLE Input。自己听没问题；若要让游戏队友听到，请改选 CABLE Input。",
+                    "译文输出不是 CABLE Input。自己听没问题；若要让对方听到，请改选 CABLE Input。",
                 )
             )
 
@@ -466,7 +466,7 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "warn",
-                    "未明确选择游戏声音来源，将使用默认捕获；若无字幕请改选系统扬声器/耳机的 Loopback。",
+                    "未明确选择字幕音源，将使用默认捕获；若无字幕请改选系统扬声器/耳机的 Loopback。",
                 )
             )
         if is_vb_cable_capture(loopback_name, loopback_device) or is_vb_cable_input(
@@ -476,7 +476,7 @@ def validate_channel_devices(
                 issues.append(
                     DeviceIssue(
                         "error",
-                        "游戏字幕捕获源是虚拟声卡，而麦克风同传正往同一条虚拟线播译文，"
+                        "同传字幕捕获源是虚拟声卡，而麦克风同传正往同一条虚拟线播译文，"
                         "会互相干扰。请改选「系统正在播放的声音 / Loopback」。",
                     )
                 )
@@ -484,7 +484,7 @@ def validate_channel_devices(
                 issues.append(
                     DeviceIssue(
                         "warn",
-                        "游戏捕获源像是虚拟声卡。同传若也走 CABLE，字幕会吃到译文。"
+                        "字幕音源像是虚拟声卡。同传若也走 CABLE，字幕会吃到译文。"
                         "建议改选系统扬声器 Loopback。",
                     )
                 )
@@ -499,7 +499,7 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "error",
-                    "语音/音乐输出与游戏字幕捕获共用同一扬声器/耳机 Loopback，"
+                    "语音/音乐输出与同传字幕捕获共用同一扬声器/耳机 Loopback，"
                     "会造成回灌或回声。请把译文/音乐输出到 "
                     "CABLE Input 或另一只设备。",
                 )
@@ -513,7 +513,7 @@ def validate_channel_devices(
             issues.append(
                 DeviceIssue(
                     "error",
-                    "语音输出为默认设备，游戏字幕使用经典 Loopback，无法保证不会捕获本应用声音。"
+                    "语音输出为默认设备，同传字幕使用经典 Loopback，无法保证不会捕获本应用声音。"
                     "请明确选择 CABLE Input / 另一个不被捕获的输出设备。",
                 )
             )
@@ -525,12 +525,12 @@ def vb_cable_setup_hint() -> str:
     if IS_WINDOWS:
         return (
             "VB-Cable 推荐链路：\n"
-            "真实麦克风 → 本应用 → CABLE Input →（系统）CABLE Output → 游戏/语音软件麦克风\n"
-            "游戏字幕：选扬声器/耳机的 Loopback，不要选 CABLE Output。\n"
+            "真实麦克风 → 本应用 → CABLE Input →（系统）CABLE Output → 目标应用的麦克风\n"
+            "同传字幕：选扬声器/耳机的 Loopback，不要选 CABLE Output。\n"
             "下载：https://vb-audio.com/Cable/"
         )
     return (
         "Linux 可用 Pulse/PipeWire 空沉或虚拟 sink 代替 VB-Cable；\n"
-        "译文输出到虚拟 sink，游戏捕获该 sink 的 monitor。\n"
-        "游戏字幕请捕获真实扬声器的 monitor，避免与虚拟 sink 回环。"
+        "译文输出到虚拟 sink，目标应用捕获该 sink 的 monitor。\n"
+        "同传字幕请捕获真实扬声器的 monitor，避免与虚拟 sink 回环。"
     )

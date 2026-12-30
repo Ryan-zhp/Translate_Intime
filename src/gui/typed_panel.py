@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import threading
+from collections.abc import Callable
 
-from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QUrl, pyqtSignal
+from PyQt6.QtCore import QBuffer, QByteArray, QIODevice, QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -18,13 +19,18 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from src.core.typed_translate import run_async, translate_and_synthesize
+from src.core.chat_text import resolve_languages
+from src.core.typed_translate import TypedSession, run_async, translate_and_synthesize
+from src.gui.typed_preferences import TypedPreferencesDialog, direction_label
+from src.models.config import AppConfigModel, SavedTranslation, TypedPreferences
+from src.utils import offline
 
 _LANGS = [
     ("中文 zh", "zh"),
     ("English en", "en"),
     ("日本語 ja", "ja"),
     ("한국어 ko", "ko"),
+    ("Русский ru", "ru"),
 ]
 
 
@@ -39,11 +45,24 @@ class TypedTranslatePanel(QWidget):
     def __init__(
         self,
         *,
-        source: str = "zh",
-        target: str = "en",
+        source: str = "auto",
+        target: str = "auto",
+        config_provider: Callable[[], AppConfigModel] = AppConfigModel,
+        save_preferences: Callable[[TypedPreferences], bool] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self._config_provider = config_provider
+        self._save_preferences = save_preferences
+        self._submitted_pair: tuple[str, str] | None = None
+        self._result: SavedTranslation | None = None
+        self._session: TypedSession | None = None
+        self._idle = QTimer(self)
+        self._idle.setSingleShot(True)
+        self._idle.setInterval(180_000)
+        self._idle.timeout.connect(self._release_session)
+        self._submitted_direction = ""
+        self._speak = False
         self._audio_bytes: QByteArray | None = None
         self._audio_buffer: QBuffer | None = None
         self._busy = False
@@ -61,14 +80,11 @@ class TypedTranslatePanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(10)
-        tip = QLabel("文本翻译和朗读使用在线服务。同语言仅朗读。")
-        tip.setWordWrap(True)
-        tip.setObjectName("appSubtitle")
-        root.addWidget(tip)
-
         lang_row = QHBoxLayout()
         self._cmb_src = QComboBox()
         self._cmb_tgt = QComboBox()
+        self._cmb_src.addItem("自动检测", "auto")
+        self._cmb_tgt.addItem("自动切换", "auto")
         for label, code in _LANGS:
             self._cmb_src.addItem(label, code)
             self._cmb_tgt.addItem(label, code)
@@ -77,12 +93,16 @@ class TypedTranslatePanel(QWidget):
         lang_row.addWidget(self._cmb_src, 1)
         lang_row.addWidget(QLabel("译文"))
         lang_row.addWidget(self._cmb_tgt, 1)
+        self._btn_preferences = QPushButton("译法偏好")
+        self._btn_preferences.setVisible(save_preferences is not None)
+        self._btn_preferences.clicked.connect(self._edit_preferences)
+        lang_row.addWidget(self._btn_preferences)
         root.addLayout(lang_row)
 
         self._input = QTextEdit()
         # Pasted rich text keeps its source colour (often black on a dark theme).
         self._input.setAcceptRichText(False)
-        self._input.setPlaceholderText("在这里输入要翻译并朗读的内容…")
+        self._input.setPlaceholderText("输入或粘贴聊天内容…")
         self._input.setMinimumHeight(120)
         root.addWidget(self._input, 2)
 
@@ -101,11 +121,19 @@ class TypedTranslatePanel(QWidget):
         self._btn_stop.setEnabled(False)
         self._btn_stop.clicked.connect(self._release_audio)
         btn_row.addWidget(self._btn_stop)
-        self._btn_run = QPushButton("翻译并朗读")
+        self._btn_speak = QPushButton("翻译并朗读")
+        self._btn_speak.setToolTip("使用在线 Edge TTS 朗读译文")
+        self._btn_speak.setEnabled(not offline.enabled())
+        self._btn_speak.clicked.connect(lambda: self._on_run(speak=True))
+        btn_row.addWidget(self._btn_speak)
+        self._btn_run = QPushButton("翻译")
         self._btn_run.setObjectName("primaryButton")
-        self._btn_run.clicked.connect(self._on_run)
+        self._btn_run.clicked.connect(lambda: self._on_run())
         btn_row.addWidget(self._btn_run)
         root.addLayout(btn_row)
+        self._input.textChanged.connect(self._preview_direction)
+        self._cmb_src.currentIndexChanged.connect(self._preview_direction)
+        self._cmb_tgt.currentIndexChanged.connect(self._preview_direction)
 
     def set_languages(self, source: str, target: str) -> None:
         self._select(self._cmb_src, source)
@@ -117,7 +145,100 @@ class TypedTranslatePanel(QWidget):
         if index >= 0:
             combo.setCurrentIndex(index)
 
-    def _on_run(self) -> None:
+    def _direction(self, text: str, config: AppConfigModel) -> tuple[str, str]:
+        return resolve_languages(
+            text,
+            self._cmb_src.currentData(),
+            self._cmb_tgt.currentData(),
+            home=config.source_language,
+            game=config.target_language,
+        )
+
+    def _preview_direction(self) -> None:
+        if self._busy or self._closed:
+            return
+        text = self._input.toPlainText().strip()
+        self._status.clear()
+        if text:
+            with contextlib.suppress(ValueError):
+                src, tgt = self._direction(text, self._config_provider())
+                self._status.setText(direction_label(src, tgt))
+
+    def _current_result(self) -> SavedTranslation | None:
+        result = self._result
+        if (
+            result is None
+            or result.source == result.target
+            or self._input.toPlainText().strip() != result.original
+        ):
+            return None
+        with contextlib.suppress(ValueError):
+            if self._direction(result.original, self._config_provider()) == (
+                result.source,
+                result.target,
+            ):
+                return result
+        return None
+
+    def _edit_preferences(self) -> None:
+        if self._save_preferences is None or self._busy or self._closed:
+            return
+        before = self._config_provider().typed_preferences
+        current = self._current_result()
+        dialog = TypedPreferencesDialog(before, current, self)
+        try:
+            while dialog.exec() == dialog.DialogCode.Accepted:
+                updated = dialog.preferences()
+                if updated == before:
+                    return
+                if not self._save_preferences(updated):
+                    continue
+                # Corrections are resolved before MT. Keep the loaded model unless the
+                # translation style changed, in which case its cache is no longer valid.
+                if self._session:
+                    if self._session.config.typed_preferences.style != updated.style:
+                        self._release_session()
+                    else:
+                        self._session.config.typed_preferences = updated.model_copy(deep=True)
+                if current is not None:
+                    self._release_audio()
+                    value = updated.lookup(current.source, current.target, current.original)
+                    if value is not None:
+                        self._output.setPlainText(value)
+                        self._result = current.model_copy(update={"translation": value})
+                    elif before.style != updated.style or before.lookup(
+                        current.source, current.target, current.original
+                    ):
+                        self._output.clear()
+                        self._result = None
+                    self._preview_direction()
+                return
+        finally:
+            dialog.deleteLater()
+
+    def _release_session(self) -> None:
+        self._idle.stop()
+        session, self._session = self._session, None
+        worker = self._worker_thread
+        if session is None:
+            return
+
+        def release() -> None:
+            if worker is not None:
+                worker.join()
+            session.close()
+
+        threading.Thread(target=release, daemon=True, name="typed-release").start()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._btn_run.setEnabled(not busy)
+        self._btn_preferences.setEnabled(not busy)
+        self._btn_speak.setEnabled(not busy and not offline.enabled())
+        if not busy:
+            self._idle.start()
+
+    def _on_run(self, *, speak: bool = False) -> None:
         if self._closed or self._busy:
             return
         text = self._input.toPlainText().strip()
@@ -125,11 +246,25 @@ class TypedTranslatePanel(QWidget):
             self._status.setText("请先输入文字。")
             self._input.setFocus()
             return
-        src = self._cmb_src.currentData()
-        tgt = self._cmb_tgt.currentData()
-        self._busy = True
-        self._btn_run.setEnabled(False)
-        self._status.setText("处理中…")
+        config = self._config_provider()
+        try:
+            src, tgt = self._direction(text, config)
+        except ValueError as exc:
+            self._status.setText(str(exc))
+            return
+        self._idle.stop()
+        if self._session is None or self._session.config != config:
+            self._release_session()
+            self._session = TypedSession(config)
+        session = self._session
+        self._release_audio()
+        self._speak = speak
+        self._output.clear()
+        self._result = None
+        self._submitted_pair = (src, tgt)
+        self._submitted_direction = direction_label(src, tgt)
+        self._set_busy(True)
+        self._status.setText(self._submitted_direction + " · 翻译中…")
 
         self._submitted_text = text
         bridge = self._bridge
@@ -141,8 +276,9 @@ class TypedTranslatePanel(QWidget):
             try:
                 if stop.is_set():
                     return
-                async with asyncio.timeout(45):
-                    translated, audio = await translate_and_synthesize(text, source=src, target=tgt)
+                translated, audio = await translate_and_synthesize(
+                    text, source=src, target=tgt, session=session, speak=speak
+                )
             finally:
                 self._task = None
             if not stop.is_set():
@@ -166,11 +302,16 @@ class TypedTranslatePanel(QWidget):
     def _on_ok(self, translated: str, audio: object) -> None:
         if self._closed:
             return
-        self._busy = False
+        self._set_busy(False)
         self._release_audio()
         self._output.setPlainText(translated)
-        self._status.setText("完成")
-        self._btn_run.setEnabled(True)
+        if self._submitted_pair and self._submitted_text and translated.strip():
+            src, tgt = self._submitted_pair
+            self._result = SavedTranslation(
+                source=src, target=tgt, original=self._submitted_text, translation=translated
+            )
+        note = " · 朗读失败" if self._speak and not audio else ""
+        self._status.setText(self._submitted_direction + note)
         self.translated.emit(self._submitted_text, translated or "")
         self._submitted_text = ""
         if isinstance(audio, bytes) and audio:
@@ -213,6 +354,7 @@ class TypedTranslatePanel(QWidget):
             return
         self._closed = True
         self._worker_stop.set()
+        self._release_session()
         task = self._task
         if task is not None:
             with contextlib.suppress(RuntimeError):  # Loop finished concurrently.
@@ -224,7 +366,6 @@ class TypedTranslatePanel(QWidget):
     def _on_fail(self, message: str) -> None:
         if self._closed:
             return
-        self._busy = False
+        self._set_busy(False)
         self._submitted_text = ""
         self._status.setText(f"失败：{message}")
-        self._btn_run.setEnabled(True)

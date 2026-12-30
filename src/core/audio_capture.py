@@ -104,7 +104,7 @@ class AudioCapture:
                         16000,
                         1,
                     ):
-                        raise ValueError("应用采集仅支持 16 kHz 单声道游戏声音")
+                        raise ValueError("应用采集仅支持 16 kHz 单声道音频")
                     self._application = ApplicationStream(self.device)
                     self._application.open()
                     self._thread = threading.Thread(

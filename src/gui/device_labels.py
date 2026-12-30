@@ -69,7 +69,7 @@ def format_device_label(role: Role, name: str, device_id: Any = None) -> str:
 
     if role == "output":
         if kind in {"vb_to_game", "app_virtual"} or "cable input" in short.lower():
-            return f"送进游戏麦克风 · {short}"
+            return f"发送到虚拟麦克风 · {short}"
         if kind == "speaker":
             return f"本机扬声器/耳机 · {short}"
         if kind == "null_sink":
@@ -89,7 +89,7 @@ def format_device_label(role: Role, name: str, device_id: Any = None) -> str:
             return f"本应用虚拟声卡回采 · {short}"
         return f"系统声音回采 · {short}"
     if kind == "app_virtual":
-        return f"推荐：游戏/系统声音捕获 · {short}"
+        return f"推荐：系统声音捕获 · {short}"
     if kind == "vb_capture":
         return f"虚拟线缆输出捕获 · {short}"
     if kind == "null_sink":
@@ -109,8 +109,8 @@ def role_hint(role: Role) -> str:
     if role == "mic":
         return "选你说话用的麦克风"
     if role == "output":
-        return "翻译语音从哪播出；要进游戏就选虚拟声卡（如 CABLE Input）"
-    return "选要翻译的游戏/系统声音来源（Loopback / monitor）"
+        return "翻译语音从哪播出；要发送给其他应用就选虚拟声卡（如 CABLE Input）"
+    return "选要翻译的音源（Loopback / monitor）"
 
 
 def distinguish_labels(items: list[tuple[int | str, str]]) -> list[str]:

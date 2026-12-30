@@ -242,7 +242,7 @@ class SpeechGate:
             return prob if self._quiet_run >= _QUIET_CONFIRM_BLOCKS else 0.0
         except Exception as exc:
             self._quiet_failed = True
-            logger.warning(f"低音量游戏声辅助检测已停用，保留原始 Silero 检测: {exc}")
+            logger.warning(f"低音量音源辅助检测已停用，保留原始 Silero 检测: {exc}")
             return 0.0
 
     def accept(self, pcm: bytes) -> bool:

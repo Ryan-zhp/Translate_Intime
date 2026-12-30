@@ -38,10 +38,10 @@ DEFAULT_HOTKEYS: dict[str, str] = {
 HOTKEY_LABELS: dict[str, str] = {
     "toggle_mic": "开/关麦克风通道",
     "mute_mic": "立即静音并关闭麦克风",
-    "toggle_game": "开/关游戏字幕通道",
+    "toggle_game": "开/关同传字幕通道",
     "stop_all": "停止全部通道",
     "toggle_mic_overlay": "开/关麦克风浮层",
-    "toggle_game_overlay": "开/关游戏浮层",
+    "toggle_game_overlay": "开/关同传字幕浮层",
     "toggle_all_overlays": "开/关全部浮层",
     "music_play_pause": "音乐：播放/暂停",
     "music_stop": "音乐：停止",

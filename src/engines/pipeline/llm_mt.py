@@ -52,6 +52,17 @@ _SYSTEM_PROMPT = (
     "Output only the translation, without quotes, notes or explanations."
 )
 
+_TYPED_PROMPT = (
+    "Translate the user's {src} chat into natural, concise {tgt}. Preserve the tone, including "
+    "slang, frustration and genuine praise. Do not add profanity or insults. "
+    "Keep names, numbers and terminology accurate. "
+    "Output only the translation, without quotes, notes or explanations."
+)
+_STANDARD_PROMPT = (
+    "Translate the user's {src} text into clear, standard {tgt}. Preserve the original "
+    "register, names, numbers and terminology. Output only the translation."
+)
+
 
 @dataclass(frozen=True)
 class HyMtModel:
@@ -251,7 +262,12 @@ class ChatCompletionMt:
         timeout: float = 8.0,
         temperature: float = 0.2,
         client: httpx.Client | None = None,
+        typed_chat: bool = False,
+        standard: bool = False,
     ) -> None:
+        self._template = _SYSTEM_PROMPT
+        if typed_chat:
+            self._template = _STANDARD_PROMPT if standard else _TYPED_PROMPT
         self._base_url = (base_url or "").strip().rstrip("/")
         self._model = (model or "").strip()
         self._api_key = (api_key or "").strip()
@@ -288,7 +304,7 @@ class ChatCompletionMt:
             self._client = None
 
     def _messages(self, text: str, source_lang: str, target_lang: str) -> list[dict[str, str]]:
-        system = _SYSTEM_PROMPT.format(src=_lang(source_lang), tgt=_lang(target_lang))
+        system = self._template.format(src=_lang(source_lang), tgt=_lang(target_lang))
         relevant = {k: v for k, v in self._glossary.items() if k in text}
         if relevant:
             terms = "; ".join(f"{k} → {v}" for k, v in relevant.items())
@@ -347,8 +363,16 @@ class ChatCompletionMt:
         return out
 
 
-def hymt_prompt(text: str, target_lang: str) -> str:
-    """Official Hy-MT single-turn instruction."""
+def hymt_prompt(text: str, target_lang: str, *, typed_chat: bool = False) -> str:
+    """Use one conversational style across messages, not per-expression instructions."""
+    if typed_chat:
+        if target_lang == "zh":
+            return f"把以下对话译成简洁、自然的中文口语，保留原意和语气，不添加粗话或解释。只输出译文：\n{text}"
+        return (
+            f"Translate the following conversation into natural, concise spoken {_lang(target_lang)}. "
+            "Match the original tone without adding profanity or insults. "
+            f"Output only the translation:\n{text}"
+        )
     if (target_lang or "")[:2].lower() == "zh":
         return f"将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n{text}"
     return (
@@ -377,7 +401,9 @@ class HyMtLocal:
         device_preference: str = "auto",
         n_ctx: int = 2048,
         auto_download: bool = True,
+        typed_chat: bool = False,
     ) -> None:
+        self._typed_chat = typed_chat
         self._repo_id = repo_id
         self._filename = filename
         self._download_mb = int(download_mb)
@@ -486,10 +512,11 @@ class HyMtLocal:
         if not self._ready:
             self.start_loading()
             return None
+        prompt = hymt_prompt(text, target_lang, typed_chat=self._typed_chat)
         try:
             with self._lock:
                 result = self._llm.create_chat_completion(
-                    messages=[{"role": "user", "content": hymt_prompt(text, target_lang)}],
+                    messages=[{"role": "user", "content": prompt}],
                     temperature=0.7,
                     top_p=0.6,
                     top_k=20,

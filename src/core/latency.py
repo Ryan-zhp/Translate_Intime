@@ -424,7 +424,10 @@ class InferenceMetrics:
     def summary(self) -> str:
         rows = []
         with self._lock:
-            for direction, title in ((Direction.INBOUND, "游戏"), (Direction.OUTBOUND, "麦克风")):
+            for direction, title in (
+                (Direction.INBOUND, "同传字幕"),
+                (Direction.OUTBOUND, "麦克风"),
+            ):
                 samples = self._asr[direction]
                 if not samples:
                     continue

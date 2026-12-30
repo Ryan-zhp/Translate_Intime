@@ -111,7 +111,7 @@ class QuickSetupDialog(QDialog):
         grid.setContentsMargins(18, 14, 18, 14)
         grid.setSpacing(10)
         self.scene = _combo(
-            [("只看字幕", "listen"), ("双向同传 · 按住报点", "duplex")],
+            [("只看字幕", "listen"), ("双向同传 · 按住说话", "duplex")],
             "duplex" if config.enable_mic and config.play_mic_voice and not first_run else "listen",
         )
         self.mine = _combo(languages, config.source_language)
@@ -119,7 +119,7 @@ class QuickSetupDialog(QDialog):
         self.profile = _combo(
             [
                 ("均衡 · 日常对话", "balanced"),
-                ("极速 · 短句报点", "turbo"),
+                ("极速 · 短句优先", "turbo"),
                 ("本地隐私 · 离线启动", "private"),
             ],
             "private"
@@ -136,7 +136,7 @@ class QuickSetupDialog(QDialog):
             (
                 ("使用场景", self.scene),
                 ("我的语言", self.mine),
-                ("游戏语言", self.theirs),
+                ("对方语言", self.theirs),
                 ("性能预设", self.profile),
                 ("翻译引擎", self.engine),
             )
@@ -200,9 +200,9 @@ class QuickSetupDialog(QDialog):
         for row, (title, combo, button) in enumerate(
             (
                 ("捕获方式", self.backend, None),
-                ("游戏声音", self.game, None),
+                ("字幕音源", self.game, None),
                 ("麦克风", self.mic, self.mic_test),
-                ("队友听到", self.output, None),
+                ("对方听到", self.output, None),
                 ("译文耳返", self.monitor, self.ear_test),
             )
         ):
@@ -298,7 +298,7 @@ class QuickSetupDialog(QDialog):
         if not private and self._base.transcript_logging_enabled:
             notes.append("翻译记录保存在本机。")
         if c.preset == "turbo":
-            notes.append("不过滤游戏静音，可能增加费用。" if c.cloud else "长句可能被拆分。")
+            notes.append("不过滤音源中的静音，可能增加费用。" if c.cloud else "长句可能被拆分。")
         self.description.setText("".join(notes))
         show_mic = c.duplex or not self._commit
         for index, row in enumerate(self._rows):
@@ -310,17 +310,19 @@ class QuickSetupDialog(QDialog):
         self.ear_test.setEnabled(c.monitor is not None)
         hints = []
         if c.application and self._commit:
-            hints.append("让游戏播放声音，再到「游戏字幕」刷新并选择应用。")
+            hints.append("让目标应用播放声音，再到「同传字幕」刷新并选择应用。")
         if show_mic:
             if self._commit:
                 key = combo_to_display(self._base.mic_hold_key)
-                hints.append(f"开启麦克风后，按住 {key} 将译文发给队友。")
+                hints.append(f"开启麦克风后，按住 {key} 将译文发给对方。")
             if c.output:
                 monitor = f"{c.output.device}.monitor"
                 if monitor in self._devices.cable_inputs:
-                    hints.append(f"游戏麦克风：{monitor}")
+                    hints.append(f"目标应用的麦克风：{monitor}")
                 elif self._devices.cable_inputs:
-                    hints.append("请核对游戏麦克风：" + "、".join(self._devices.cable_inputs[:2]))
+                    hints.append(
+                        "请核对目标应用的麦克风：" + "、".join(self._devices.cable_inputs[:2])
+                    )
                 else:
                     hints.append("未找到配对设备，请检查 CABLE Output 或虚拟输出的 monitor。")
             hints.append("测音量不保存或转发录音；短音只发往所选耳机。")

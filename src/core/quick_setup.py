@@ -53,7 +53,7 @@ class SetupChoices:
     def engine_config(self, base: AppConfigModel) -> AppConfigModel:
         """Use the same model choices for offline checks and final save."""
         if self.language == self.game_language:
-            raise ValueError("我的语言和游戏语言不能相同。")
+            raise ValueError("我的语言和对方语言不能相同。")
         if self.preset not in {"balanced", "turbo", "private"}:
             raise ValueError("请选择性能预设。")
         private = self.preset == "private"
@@ -77,7 +77,7 @@ class SetupChoices:
         }
         if not self.cloud:
             if self.duplex and self.game_language not in {"zh", "en"}:
-                raise ValueError("本地语音只支持中文或英文报点。请改选「只看字幕」或更换游戏语言。")
+                raise ValueError("本地语音只支持中文或英文播报。请改选「只看字幕」或更换对方语言。")
             changes.update(
                 economy_asr_backend="local",
                 economy_mt_backend="nllb",
@@ -146,5 +146,5 @@ class SetupChoices:
                     loopback_name=self.game.name,
                 )
             ):
-                raise ValueError("游戏声音会包含耳返。请关闭耳返，或改用「指定应用」。")
+                raise ValueError("字幕音源会包含耳返。请关闭耳返，或改用「指定应用」。")
         return cfg

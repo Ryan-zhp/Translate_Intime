@@ -559,7 +559,7 @@ def build_economy_backends(
     return asrs, mt, tts
 
 
-def build_economy_mt(config: AppConfigModel) -> MtBackend:
+def build_economy_mt(config: AppConfigModel, *, typed_chat: bool = False) -> MtBackend:
     """Translation backend chosen in the economy settings (also used for quick phrases)."""
     mt_device = task_device(config, "mt")
     nllb_model = (
@@ -573,6 +573,7 @@ def build_economy_mt(config: AppConfigModel) -> MtBackend:
             if model.id != config.economy_hymt_model:
                 raise offline.OfflineError("未知的离线 Hy-MT 模型")
             return HyMtLocal(
+                typed_chat=typed_chat and config.typed_preferences.style == "natural",
                 repo_id=model.repo_id,
                 filename=model.filename,
                 device_preference=mt_device,
@@ -595,6 +596,8 @@ def build_economy_mt(config: AppConfigModel) -> MtBackend:
         )
     elif mt_pref == "llm":
         llm = ChatCompletionMt(
+            typed_chat=typed_chat,
+            standard=typed_chat and config.typed_preferences.style == "standard",
             base_url=getattr(config, "economy_llm_base_url", "") or "",
             model=getattr(config, "economy_llm_model", "") or "",
             api_key=getattr(config, "economy_llm_api_key", "") or "",
@@ -613,6 +616,7 @@ def build_economy_mt(config: AppConfigModel) -> MtBackend:
         model = hymt_model(getattr(config, "economy_hymt_model", None))
         mt = FallbackMt(
             HyMtLocal(
+                typed_chat=typed_chat and config.typed_preferences.style == "natural",
                 repo_id=model.repo_id,
                 filename=model.filename,
                 download_mb=model.size_mb,

@@ -39,7 +39,7 @@ def mic_problem(cfg: AppConfigModel) -> str:
         or cfg.output_device is None
         or not is_vb_cable_input(cfg.output_device_name, cfg.output_device)
     ):
-        return "原声直通或译文耳返需要开启语音输出，并明确选择面向队友的虚拟声卡。"
+        return "原声直通或译文耳返需要开启语音输出，并明确选择面向对方的虚拟声卡。"
     if cfg.monitor_device is not None:
         if cfg.mic_mode == "direct":
             return "原声直通不播放译文，请关闭译文耳返。"

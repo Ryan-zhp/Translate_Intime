@@ -38,7 +38,7 @@ class HotkeyDialog(QDialog):
         root.setSpacing(12)
 
         tip = QLabel(
-            "快捷键在游戏/其他窗口前台时也生效。\n"
+            "快捷键在其他窗口处于前台时也生效。\n"
             "点击输入框后按下组合键；Esc 清空该项；需包含 Ctrl/Alt/Shift 等修饰键。"
         )
         tip.setWordWrap(True)

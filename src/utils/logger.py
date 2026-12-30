@@ -24,7 +24,7 @@ _LINE_PATTERN = re.compile(
 )
 _DIR_LABELS = {
     "OUTBOUND": "麦克风",
-    "INBOUND": "游戏",
+    "INBOUND": "同传字幕",
     "TYPED": "打字",
 }
 

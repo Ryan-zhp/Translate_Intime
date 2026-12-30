@@ -139,12 +139,12 @@ class PhrasePanel(QWidget):
         self._chk_translate = QCheckBox()
         self._chk_translate.toggled.connect(self._on_translate_toggled)
         self._chk_overlay = QCheckBox("显示悬浮窗")
-        self._chk_overlay.setToolTip("悬浮窗不抢焦点：点击常用语时游戏输入框保持选中")
+        self._chk_overlay.setToolTip("悬浮窗不抢焦点：点击常用语时原输入框保持选中")
         self._chk_overlay.toggled.connect(self._on_overlay_toggled)
         self._chk_bilingual = QCheckBox("双语发送")
         self._chk_bilingual.setToolTip(
             "同时输入原文和译文，中间换行（原文在上）。\n"
-            "部分游戏的聊天框是单行的，换行可能被吞掉或在换行处直接发出"
+            "部分应用的聊天框是单行的，换行可能被吞掉或在换行处直接发出"
         )
         self._chk_bilingual.toggled.connect(self._on_bilingual_toggled)
         option_row.addWidget(self._chk_translate)

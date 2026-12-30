@@ -26,6 +26,7 @@ def test_nllb_lang_code_mapping() -> None:
     assert nllb_lang_code("en") == "eng_Latn"
     assert nllb_lang_code("ja") == "jpn_Jpan"
     assert nllb_lang_code("ko") == "kor_Hang"
+    assert nllb_lang_code("ru") == "rus_Cyrl"
     assert nllb_lang_code("zh-CN") == "zho_Hans"
     assert nllb_lang_code("EN") == "eng_Latn"
     assert nllb_lang_code("fr") is None

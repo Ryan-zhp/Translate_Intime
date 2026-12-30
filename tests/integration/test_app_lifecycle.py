@@ -69,7 +69,8 @@ def build():
     window = mw.MainWindow()
     assert offline.enabled() == expected
     assert window._chk_offline.isChecked() == (mode=='saved')
-    assert window._typed_panel.isEnabled() != expected
+    assert window._typed_panel.isEnabled()
+    assert window._typed_panel._btn_speak.isEnabled() != expected
     assert ('离线模式' in window.windowTitle()) == expected
     window._pipeline=TranslationPipeline(config)
     now=time.monotonic()

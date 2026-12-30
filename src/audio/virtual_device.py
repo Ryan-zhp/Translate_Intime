@@ -1,6 +1,6 @@
 """
 虚拟音频设备管理器 - 跨平台（Windows/Linux）虚拟音频设备管理
-用于将合成语音输出到游戏输入，以及捕获游戏输出声音
+用于将合成语音输出到其他应用输入，以及捕获其他应用播放的声音
 """
 
 import platform
@@ -25,12 +25,12 @@ class VirtualAudioDevice:
         self.name = name
         self.is_windows = OS_NAME == "Windows"
 
-    # --- 虚拟扬声器（TTS输出 -> 游戏麦克风输入） ---
+    # --- 虚拟扬声器（TTS输出 -> 目标应用的麦克风输入） ---
 
     def create_loopback_speaker_to_mic(self) -> bool:
         """
         创建虚拟扬声器 -> 虚拟麦克风的环回。
-        应用将合成的语音播放到虚拟扬声器，游戏将此虚拟麦克风作为输入。
+        应用将合成的语音播放到虚拟扬声器，其他应用将此虚拟麦克风作为输入。
         """
         if self.is_windows:
             return self._windows_create_speaker()
@@ -92,7 +92,7 @@ class VirtualAudioDevice:
 
     def _linux_create_mic_monitor(self) -> bool:
         """
-        Linux: 创建虚拟扬声器的 monitor 源，用于捕获游戏声音
+        Linux: 创建虚拟扬声器的 monitor 源，用于捕获字幕音源
         """
         try:
             # null sink 自带 monitor 源: {sink_name}.monitor
@@ -117,7 +117,7 @@ class VirtualAudioDevice:
             return f"{self.name}_sink"
 
     def get_virtual_mic_monitor_name(self) -> str | None:
-        """获取虚拟扬声器 monitor 源（用于捕获游戏声音）"""
+        """获取虚拟扬声器 monitor 源（用于捕获字幕音源）"""
         if self.is_windows:
             return "CABLE Output (VB-Audio Virtual Cable)"
         else:

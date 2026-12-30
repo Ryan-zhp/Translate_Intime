@@ -127,7 +127,7 @@ class TranslationPipeline(QObject):
         # TTS 播放期间，输入音频**不丢弃**，而是缓存到 buffer。
         # 当 TTS 静音窗口解除（句间停顿够长）时，批量回放给翻译引擎。
         # 好处：连续说话中间停顿不会被截断；同时回灌不会触发新翻译。
-        # 同时作用于 outbound (麦克风) 和 inbound (游戏字幕/loopback) 两个方向。
+        # 同时作用于 outbound (麦克风) 和 inbound (同传字幕/loopback) 两个方向。
         self._tts_playing_until: float = 0.0
         self._tts_min_silence_sec: float = 2.0
         self._tts_silence_margin_sec: float = 0.5
@@ -395,7 +395,7 @@ class TranslationPipeline(QObject):
             ):
                 raise EngineLoadError("请刷新应用并选择要捕获的播放源。")
             if application is not None and self._config.capture_backend != "application":
-                raise EngineLoadError("游戏捕获方式已变更，请重新启动通道。")
+                raise EngineLoadError("字幕捕获方式已变更，请重新启动通道。")
 
         outbound = direction == Direction.OUTBOUND
         direct = outbound and self._config.mic_mode == "direct"
@@ -411,7 +411,7 @@ class TranslationPipeline(QObject):
         game_voice = (self._inbound_active and self._play_inbound_voice) if outbound else play_voice
         if exclusive_output and game_voice:
             raise EngineLoadError(
-                "原声直通和耳返需要独立输出，请关闭游戏语音输出，仅保留游戏字幕。"
+                "原声直通和耳返需要独立输出，请关闭字幕译文语音输出，仅保留同传字幕。"
             )
         if outbound:
             if problem := mic_problem(self._config):
@@ -462,7 +462,7 @@ class TranslationPipeline(QObject):
             raise EngineLoadError(reason)
 
         mode = self.mode
-        label = "麦克风" if direction == Direction.OUTBOUND else "游戏字幕"
+        label = "麦克风" if direction == Direction.OUTBOUND else "同传字幕"
         engine_label = "原声直通" if direct else ("火山同传" if mode == "volc" else "经济模式")
         self.log_message.emit(f"正在连接{engine_label}（{label}）…")
 
@@ -647,10 +647,10 @@ class TranslationPipeline(QObject):
             self._inbound_loopback = application or self._loopback_device
             if application is not None:
                 self.log_message.emit(
-                    f"游戏声音：指定应用（{application.backend} #{application.identifier}）"
+                    f"字幕音源：指定应用（{application.backend} #{application.identifier}）"
                 )
             else:
-                self.log_message.emit(f"游戏声音捕获设备：{self._loopback_device!r}")
+                self.log_message.emit(f"字幕捕获设备：{self._loopback_device!r}")
 
         self.log_message.emit(f"{engine_label}已就绪（{label}）")
         if mode == "economy" and reason:
@@ -677,9 +677,9 @@ class TranslationPipeline(QObject):
             sens = self._vad_inbound.sensitivity
             preset = getattr(self._config, "quality_preset", "balanced") or "balanced"
             backend = self._vad_inbound.backend
-            self.log_message.emit(f"游戏字幕 VAD 已启用（{backend}/{sens} · 档位 {preset}）")
+            self.log_message.emit(f"同传字幕 VAD 已启用（{backend}/{sens} · 档位 {preset}）")
         elif direction == Direction.INBOUND:
-            self.log_message.emit("游戏字幕 VAD 已关闭（视频/游戏人声更完整）")
+            self.log_message.emit("同传字幕 VAD 已关闭（播放内容中的人声更完整）")
 
     def _rollback_channel_start(
         self,
@@ -757,14 +757,14 @@ class TranslationPipeline(QObject):
             )
             if picked is not None:
                 if self._loopback_device in (None, ""):
-                    self.log_message.emit("未指定游戏声音来源，已自动选择系统 Loopback")
+                    self.log_message.emit("未指定字幕音源，已自动选择系统 Loopback")
                 if isinstance(picked, (int, str)):
                     return picked
         except Exception as exc:
             logger.warning(f"Auto-select loopback failed: {exc}")
         raise EngineLoadError(
             "未找到可用的系统声音捕获（Loopback / monitor）。\n"
-            "请打开「高级」，在「游戏声音」里手动选择正在播放视频的扬声器/耳机 Loopback。"
+            "请打开「高级」，在「字幕音源」里手动选择正在播放视频的扬声器/耳机 Loopback。"
         )
 
     def _device_name(self, device: int | str | None, *, kind: str) -> str:
@@ -835,11 +835,11 @@ class TranslationPipeline(QObject):
             if shared:
                 self._inbound_feedback_route = True
                 self.log_message.emit(
-                    "语音输出会被游戏字幕捕获（同一设备的 Loopback/监听），"
-                    "已启用回采消除：译文不会再被当成游戏声音识别。"
+                    "语音输出会被同传字幕捕获（同一设备的 Loopback/监听），"
+                    "已启用回采消除：译文不会再被当成字幕音源识别。"
                 )
         except Exception as exc:
-            logger.warning(f"回灌检查未能完成，播报期间将暂停游戏声道: {exc}")
+            logger.warning(f"回灌检查未能完成，播报期间将暂停字幕通道: {exc}")
             return
         self._inbound_route_checked = True
 
@@ -912,7 +912,7 @@ class TranslationPipeline(QObject):
         if self._player is not None and not other_wants:
             self._stop_player()
 
-        label = "麦克风" if direction == Direction.OUTBOUND else "游戏字幕"
+        label = "麦克风" if direction == Direction.OUTBOUND else "同传字幕"
         self.log_message.emit(f"{label}通道已停止")
         logger.info(f"Channel stopped: {direction.value}")
 
@@ -978,7 +978,7 @@ class TranslationPipeline(QObject):
                 )
             ):
                 raise EngineLoadError(
-                    "游戏字幕正在回采麦克风输出或耳返，请改选指定应用或独立设备。"
+                    "同传字幕正在回采麦克风输出或耳返，请改选指定应用或独立设备。"
                 )
 
     def silence_mic(self) -> None:
@@ -1085,11 +1085,11 @@ class TranslationPipeline(QObject):
         """
         if direction == Direction.OUTBOUND:
             self.silence_mic()
-        label = "麦克风" if direction == Direction.OUTBOUND else "游戏声音"
+        label = "麦克风" if direction == Direction.OUTBOUND else "字幕音源"
         message = (
             str(exc)
             if isinstance(exc, (CaptureTimingError, HoldRouteError))
-            else f"{label}音频设备已断开，通道已停止：{exc}"
+            else f"{label}已断开，通道已停止：{exc}"
         )
         logger.warning(message)
         self.engine_status_changed.emit(direction.value, self.mode, "error")
@@ -1295,7 +1295,7 @@ class TranslationPipeline(QObject):
                     on_first_write=lambda: self.write_metrics.record(trace, backlog_ms),
                 )
         else:
-            dir_label = "麦克风" if direction == Direction.OUTBOUND else "游戏"
+            dir_label = "麦克风" if direction == Direction.OUTBOUND else "同传字幕"
             logger.warning(
                 f"{dir_label}通道语音输出被丢弃：AudioPlayer 未创建 "
                 f"(output_device={self._output_device!r})"
@@ -1379,7 +1379,7 @@ class TranslationPipeline(QObject):
             logger.info("麦克风通道已启用软件回声消除")
         if loop and self._aec_inbound is None:
             self._aec_inbound = LoopbackEchoCanceller(self._reference)
-            logger.info("游戏字幕通道已启用回采消除（本应用语音输出）")
+            logger.info("同传字幕通道已启用回采消除（本应用语音输出）")
 
     def _drop_echo_canceller(self) -> None:
         player = self._player
@@ -1418,7 +1418,7 @@ class TranslationPipeline(QObject):
     def _handle_pcm_with_feedback_suppression(self, direction: Direction, pcm: bytes) -> None:
         """统一回灌抑制：TTS 播放期间入 buffer；窗口解除时回放。
 
-        同时适用于 outbound (麦克风) 和 inbound (游戏字幕/loopback) 两个方向。
+        同时适用于 outbound (麦克风) 和 inbound (同传字幕/loopback) 两个方向。
         关键点：buffer 写入必须在录音线程**快**（O(1)），
         否则会卡住采集。实际回放放在主流程外。
 
@@ -1522,7 +1522,7 @@ class TranslationPipeline(QObject):
         self._end_tts_mute_for_barge_in(direction)
 
     def _log_inbound_vad_diag(self, gate: SpeechGate | None) -> None:
-        """每 5 秒输出一次游戏字幕 VAD 诊断信息。"""
+        """每 5 秒输出一次同传字幕 VAD 诊断信息。"""
         if gate is None:
             return
         st = gate.stats()
@@ -1530,7 +1530,7 @@ class TranslationPipeline(QObject):
         if not total:
             return
         msg = (
-            f"游戏捕获电平 {st.backend} RMS={st.rms:.4f} "
+            f"字幕捕获电平 {st.backend} RMS={st.rms:.4f} "
             f"VAD={'开' if st.open else '关'} "
             f"近5秒送出 {self._vad_pass_chunks}/{total}"
         )
@@ -1542,7 +1542,7 @@ class TranslationPipeline(QObject):
                 msg += f" · 回声消除对齐中静音 {muted:.1f}s"
                 logger.info(f"[AEC] 近5秒对齐中静音 {muted:.1f}s")
         if st.rms < 0.002:
-            msg += " · 几乎无声，请确认「游戏声音」选的是正在播放视频的扬声器 Loopback"
+            msg += " · 几乎无声，请确认「字幕音源」选的是正在播放视频的扬声器 Loopback"
         elif self._vad_pass_chunks == 0:
             msg += " · 有声但被 VAD 拦住，可在设置把灵敏度改「宽松」或暂时关闭 VAD"
         self.log_message.emit(msg)
@@ -1587,7 +1587,7 @@ class TranslationPipeline(QObject):
         if self._ducker is not None:
             with contextlib.suppress(Exception):
                 self._ducker.release()
-        label = "麦克风" if direction == Direction.OUTBOUND else "游戏字幕"
+        label = "麦克风" if direction == Direction.OUTBOUND else "同传字幕"
         self.log_message.emit(f"检测到{label}抢话，提前结束 TTS 静音")
         logger.info(f"Barge-in detected ({direction.value}); ending TTS mute early")
         self._flush_feedback_buffer(direction)

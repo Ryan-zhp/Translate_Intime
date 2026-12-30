@@ -236,7 +236,7 @@ def test_mic_mode_monitor_and_hold_key_wait_for_save(window, monkeypatch, qtbot)
 def test_header_and_preview_follow_real_state(window):
     from src.models.enums import Direction
 
-    assert window._page_title.text() == "游戏字幕"
+    assert window._page_title.text() == "同传字幕"
     assert window._log_panel.isHidden() and not window._btn_status_panel.isChecked()
     assert not window._btn_save.isEnabled() and window._game_preview.isHidden()
     window._btn_status_panel.click()
@@ -1087,3 +1087,49 @@ def test_custom_word_import_preserves_order_and_personal_translations(qtbot):
     words, terms = dialog.result_corpus()
     assert words[:2] == ["Zed", "Dire"] and words.count("Dire") == 1
     assert terms["Dire"] == "自定译法" and terms["Radiant"] == "天辉"
+
+
+def test_typed_preferences_persist_without_applying_drafts_or_restarting(window, monkeypatch):
+    from src.models.config import TypedPreferences
+
+    monkeypatch.setattr(window, "_reset_economy_engine", lambda *_: pytest.fail("engine reset"))
+    monkeypatch.setattr(window, "_reset_engine_for_setting", lambda *_: pytest.fail("engine reset"))
+    original_hotkeys = window._config.hotkeys
+    draft = HotkeyConfig(enabled=not original_hotkeys.enabled)
+    window._hotkeys_draft = draft
+    window._phrase_panel.add_phrase("新草稿")
+    prefs = TypedPreferences(
+        style="standard",
+        saved=[
+            {
+                "source": "zh",
+                "target": "en",
+                "original": "我真的服了",
+                "translation": "I can't even.",
+            }
+        ],
+    )
+    assert window._save_typed_preferences(prefs)
+    saved = _saved()
+    assert saved.typed_preferences == prefs
+    assert saved.hotkeys == original_hotkeys and window._hotkeys_draft == draft
+    assert all(p.text != "新草稿" for p in saved.quick_phrases.active_group().phrases)
+    assert window._is_dirty()
+    window._on_save()
+    assert _saved().typed_preferences == prefs and _saved().hotkeys == draft
+    assert not window._is_dirty()
+
+
+def test_simultaneous_subtitles_use_consistent_labels(window):
+    from PyQt6.QtWidgets import QAbstractButton, QComboBox, QLabel, QWidget
+
+    from src.gui.main_window import _PAGE_TITLES
+
+    assert _PAGE_TITLES[0] == "同传字幕"
+    assert window._chk_enable_game.text() == "启用同传字幕"
+    for widget in window.findChildren(QWidget):
+        assert "游戏" not in widget.toolTip()
+        if isinstance(widget, (QLabel, QAbstractButton)):
+            assert "游戏" not in widget.text()
+        if isinstance(widget, QComboBox):
+            assert all("游戏" not in widget.itemText(i) for i in range(widget.count()))

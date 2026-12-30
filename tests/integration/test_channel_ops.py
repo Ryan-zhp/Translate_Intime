@@ -124,7 +124,7 @@ def test_unplugged_device_stops_channel_and_resets_buttons(window, qtbot) -> Non
     window._pipeline = pipeline
     window._refresh_channel_buttons()
 
-    window._on_channel_lost(Direction.INBOUND.value, "游戏声音音频设备已断开")
+    window._on_channel_lost(Direction.INBOUND.value, "字幕音源已断开")
 
     qtbot.waitUntil(lambda: not pipeline.active, timeout=3000)
     qtbot.waitUntil(lambda: window._btn_game.isEnabled(), timeout=3000)

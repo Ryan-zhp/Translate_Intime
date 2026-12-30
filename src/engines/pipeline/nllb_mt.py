@@ -24,6 +24,7 @@ _LANG_MAP = {
     "en": "eng_Latn",
     "ja": "jpn_Jpan",
     "ko": "kor_Hang",
+    "ru": "rus_Cyrl",
 }
 _LOG_INTERVAL_SEC = 30.0
 

@@ -33,7 +33,7 @@ def asr_language_problem(config: AppConfigModel, direction: Direction) -> str:
     model = channel_asr_model(config, direction)
     if supports_asr_language(model, language):
         return ""
-    channel = "麦克风" if outbound else "游戏/视频"
+    channel = "麦克风" if outbound else "同传字幕"
     return f"{channel}识别模型不支持当前输入语言，请在「本地模型」改选自动或多语言模型。"
 
 
@@ -150,7 +150,7 @@ ASR_OPTIONS: list[OfflineModelOption] = [
         download_mb=240,
         ram_mb=600,
         quality="良好，自带标点大小写",
-        note="体积小速度快；游戏BGM段有噪点",
+        note="体积小速度快；背景音乐段有噪点",
         recommended=False,
     ),
     OfflineModelOption(
